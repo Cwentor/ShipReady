@@ -26,7 +26,7 @@ MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_FILE_BYTES = 384 * 1024
 MAX_SYMBOLS = 1200
 MAX_CALLS = 6000
-PARSER_VERSION = "source-index-v3-runtime-20261226"
+PARSER_VERSION = "source-index-v4-dependency-20261226"
 _SOURCE_EXTS = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".vue"}
 _JS_EXTS = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
 _CACHE: OrderedDict[tuple, "SourceIndex"] = OrderedDict()
@@ -93,6 +93,9 @@ class SourceIndex:
     limitations: list[str]
     aliases: dict[str, set[str]]
     coverage_complete: bool
+    module_edges: list[dict] = field(default_factory=list)
+    express_metadata: dict[str, dict] = field(default_factory=dict)
+    source_file_hashes: dict[str, str] = field(default_factory=dict)
 
     def snippet(self, ref: Symbol) -> str:
         return "\n".join(self.texts[ref.path].splitlines()[ref.start_line - 1:ref.end_line])
@@ -181,12 +184,12 @@ def _scan_python(path: str, text: str) -> dict:
         if isinstance(node, ast.ImportFrom):
             spec = "." * node.level + (node.module or "")
             imports.extend({"local": a.asname or a.name, "imported": a.name,
-                            "spec": spec, "python": True} for a in node.names if a.name != "*")
+                            "spec": spec, "python": True, "line": node.lineno} for a in node.names if a.name != "*")
             if any(a.name == "*" for a in node.names):
                 warnings.append("通配符导入解析不完整：" + path)
         elif isinstance(node, ast.Import):
             imports.extend({"local": a.asname or a.name.split(".")[0], "imported": "*",
-                            "spec": a.name, "python": True} for a in node.names)
+                            "spec": a.name, "python": True, "line": node.lineno} for a in node.names)
         if isinstance(node, ast.Call):
             name = _dotted(node.func)
             if name:
@@ -214,7 +217,7 @@ const fs = require('fs');
 const ts = require(process.argv[1]);
 const inputs = JSON.parse(fs.readFileSync(0, 'utf8'));
 const result = [];
-let remainingSymbols = 1200, remainingCalls = 6000, remainingNodes = 360000, remainingRequests = 1200;
+let remainingSymbols = 1200, remainingCalls = 6000, remainingNodes = 360000, remainingRequests = 1200, remainingRouteHints = 1600;
 for (const input of inputs) {
   const kind = input.ext === '.tsx' ? ts.ScriptKind.TSX : input.ext === '.jsx' ? ts.ScriptKind.JSX :
     input.ext === '.ts' ? ts.ScriptKind.TS : ts.ScriptKind.JS;
@@ -320,10 +323,10 @@ for (const input of inputs) {
     if (ts.isImportDeclaration(n) && ts.isStringLiteralLike(n.moduleSpecifier)) {
       const spec=n.moduleSpecifier.text, c=n.importClause;
       if(c) {
-        if(c.name) imports.push({local:c.name.text,imported:'default',spec});
-        if(c.namedBindings && ts.isNamespaceImport(c.namedBindings)) imports.push({local:c.namedBindings.name.text,imported:'*',spec});
+        if(c.name) imports.push({local:c.name.text,imported:'default',spec,line:line(n.getStart(sf))});
+        if(c.namedBindings && ts.isNamespaceImport(c.namedBindings)) imports.push({local:c.namedBindings.name.text,imported:'*',spec,line:line(n.getStart(sf))});
         if(c.namedBindings && ts.isNamedImports(c.namedBindings)) for(const e of c.namedBindings.elements)
-          imports.push({local:e.name.text,imported:(e.propertyName||e.name).text,spec});
+          imports.push({local:e.name.text,imported:(e.propertyName||e.name).text,spec,line:line(n.getStart(sf))});
       }
     }
     if(ts.isExportDeclaration(n) && n.exportClause && ts.isNamedExports(n.exportClause)) {
@@ -378,7 +381,111 @@ for (const input of inputs) {
   if(sf.parseDiagnostics.length) warnings.push('TypeScript parser reported syntax errors（语法错误）');
   if(ambiguous.size) warnings.push('DOM 别名存在歧义，已省略');
   if(imports.length>1200) warn('导入绑定预算超限');
-  result.push({key:input.key,symbols:rows,imports:imports.slice(0,1200),warnings});
+  // Express candidates use only module-level syntax and explicit framework
+  // imports. Imported application code is never required or executed.
+  const ex={containers:[],imports:[],exports:[],mounts:[],routes:[],unknown:false};
+  const exAliases=new Map(), bindCount=new Map();
+  const count=k=>{if(k)bindCount.set(k,(bindCount.get(k)||0)+1);};
+  const requireOf=n=>!bindCount.has('require') && n && ts.isCallExpression(n) && nameOf(n.expression)==='require' &&
+    n.arguments.length===1 ? literal(n.arguments[0]) : null;
+  const decls=sf.statements.flatMap(s=>ts.isVariableStatement(s)?Array.from(s.declarationList.declarations):[]);
+  for(const d of decls) {
+    if(ts.isIdentifier(d.name)) count(d.name.text);
+    else if(ts.isObjectBindingPattern(d.name)) for(const e of d.name.elements) if(ts.isIdentifier(e.name)) count(e.name.text);
+  }
+  for(const s of sf.statements) {
+    if((ts.isFunctionDeclaration(s)||ts.isClassDeclaration(s))&&s.name)count(s.name.text);
+    if(ts.isImportDeclaration(s)&&s.importClause) {
+      const c=s.importClause;
+      if(c.name)count(c.name.text);
+      if(c.namedBindings&&ts.isNamespaceImport(c.namedBindings)) count(c.namedBindings.name.text);
+      if(c.namedBindings&&ts.isNamedImports(c.namedBindings))for(const e of c.namedBindings.elements)count(e.name.text);
+    }
+  }
+  const bindImport=(local, spec, imported, pos)=>{
+    if(bindCount.get(local)!==1)return;
+    if(spec==='express'){
+      if(imported==='default')exAliases.set(local,'express');
+      if(imported==='*')exAliases.set(local,'express_namespace');
+      if(imported==='Router')exAliases.set(local,'router');
+    }else if(typeof spec==='string'&&spec.startsWith('.')){
+      ex.imports.push({local,spec,imported,line:line(pos)});
+    }
+  };
+  for(const s of sf.statements) {
+    if(ts.isImportDeclaration(s)&&s.importClause&&!s.importClause.isTypeOnly) {
+      const spec=literal(s.moduleSpecifier),c=s.importClause;
+      if(c.name)bindImport(c.name.text,spec,'default',s.getStart(sf));
+      if(c.namedBindings&&ts.isNamespaceImport(c.namedBindings))bindImport(c.namedBindings.name.text,spec,'*',s.getStart(sf));
+      if(c.namedBindings&&ts.isNamedImports(c.namedBindings))for(const e of c.namedBindings.elements)
+        if(!e.isTypeOnly)bindImport(e.name.text,spec,(e.propertyName||e.name).text,s.getStart(sf));
+    }
+  }
+  for(const d of decls) {
+    if(!(d.parent.flags&ts.NodeFlags.Const))continue;
+    const init=d.initializer, spec=requireOf(init);
+    if(spec&&ts.isIdentifier(d.name))bindImport(d.name.text,spec,spec==='express'?'default':'cjs',d.getStart(sf));
+    if(spec&&ts.isObjectBindingPattern(d.name))for(const e of d.name.elements)
+      if(ts.isIdentifier(e.name)&&!e.dotDotDotToken&&!e.initializer)
+        bindImport(e.name.text,spec,e.propertyName?.text||e.name.text,d.getStart(sf));
+  }
+  const pushHint=(key,item)=>{
+    if(remainingRouteHints<=0){ex.unknown=true;warn('Express 静态路由元数据达到预算');return;}
+    remainingRouteHints--;
+    ex[key].push(item);
+  };
+  for(const d of decls) {
+    if(!ts.isIdentifier(d.name)||!d.initializer||!ts.isCallExpression(d.initializer))continue;
+    const local=d.name.text, name=nameOf(d.initializer.expression)||'', alias=exAliases.get(name);
+    const kind=alias==='express'?'Express':
+      alias==='router'||(name.endsWith('.Router')&&['express','express_namespace'].includes(exAliases.get(name.slice(0,-7))))?'ExpressRouter':null;
+    if(!kind)continue;
+    if(!(d.parent.flags&ts.NodeFlags.Const)||bindCount.get(local)!==1){ex.unknown=true;continue;}
+    pushHint('containers',{name:local,kind});
+    const statement=d.parent.parent;
+    if(has(statement,ts.SyntaxKind.ExportKeyword))pushHint('exports',{local,exported:local});
+  }
+  for(const e of explicitExports)pushHint('exports',{local:e.local,exported:e.as});
+  // Include named handler exports for module-to-module route declarations.
+  for(const row of rows) if(row.parent==='<module>'&&row.name===row.local_name)
+    for(const name of row.exported)pushHint('exports',{local:row.name,exported:name});
+  const exKnown=new Set(ex.containers.map(x=>x.name));
+  for(const s of sf.statements) {
+    if(!ts.isExpressionStatement(s))continue;
+    const expr=s.expression;
+    if(ts.isBinaryExpression(expr)&&expr.operatorToken.kind===ts.SyntaxKind.EqualsToken){
+      const left=nameOf(expr.left)||'',right=nameOf(expr.right);
+      if(right&&left==='module.exports')pushHint('exports',{local:right,exported:'cjs'});
+      const named=left.match(/^(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)$/);
+      if(right&&named)pushHint('exports',{local:right,exported:named[1]});
+      continue;
+    }
+    if(!ts.isCallExpression(expr)||!ts.isPropertyAccessExpression(expr.expression))continue;
+    const owner=nameOf(expr.expression.expression), op=expr.expression.name.text, args=expr.arguments;
+    if(!exKnown.has(owner))continue;
+    const pos=line(expr.getStart(sf));
+    if(op==='use'){
+      if(args.length===1||args.length===2){
+        const child=nameOf(args[args.length-1]), mount=args.length===1?'':literal(args[0]);
+        if(child)pushHint('mounts',{owner,child,prefix:mount,line:pos});
+        else if(args.length>1)ex.unknown=true;
+      }else ex.unknown=true;
+      continue;
+    }
+    if(op==='route'||op==='all'){ex.unknown=true;continue;}
+    if(!methods.has(op.toUpperCase())||op!==op.toLowerCase())continue;
+    // Multiple middlewares are not equivalent to a unique handler.
+    const path=literal(args[0]), handler=args.length===2?args[1]:null;
+    if(path===null||!handler){ex.unknown=true;continue;}
+    const handlerName=nameOf(handler);
+    if(handlerName)pushHint('routes',{owner,method:op.toUpperCase(),path,handler:handlerName,line:pos});
+    else if(ts.isArrowFunction(handler)||ts.isFunctionExpression(handler))
+      pushHint('routes',{owner,method:op.toUpperCase(),path,line:pos,
+        handler_start:line(handler.getStart(sf)),handler_end:line(Math.max(handler.getStart(sf),handler.end-1))});
+    else ex.unknown=true;
+  }
+  if(ex.imports.length>240) {ex.imports=ex.imports.slice(0,240);ex.unknown=true;}
+  result.push({key:input.key,symbols:rows,imports:imports.slice(0,1200),warnings,express:ex});
 }
 process.stdout.write(JSON.stringify(result));
 """
@@ -567,12 +674,18 @@ def build_source_index(root: Path, manifest: dict) -> SourceIndex:
 
     symbols: dict[str, Symbol] = {}
     imports_by_file: dict[str, list[dict]] = defaultdict(list)
+    express_metadata: dict[str, dict] = {}
     call_budget = MAX_CALLS
     for path, language, record in records:
         parse_bad = any("syntax" in str(w).lower() for w in record.get("warnings", []))
         for warning in record.get("warnings", []):
             warnings.append(path + ": " + str(warning))
         imports_by_file[path].extend(record.get("imports", []))
+        meta = record.get("express")
+        if not parse_bad and path not in markup and meta and any(meta.get(k) for k in ("containers", "imports", "exports")):
+            express_metadata[path] = meta
+            imports_by_file[path].extend({**binding, "imported": "*" if binding["imported"] == "cjs" else binding["imported"]}
+                                         for binding in meta["imports"])
         for row in record.get("symbols", []):
             if len(symbols) >= MAX_SYMBOLS:
                 warnings.append("源码索引符号预算超限。")
@@ -677,7 +790,38 @@ def build_source_index(root: Path, manifest: dict) -> SourceIndex:
                           "from_ref_id": caller.ref_id, "to_ref_id": callee.ref_id,
                           "from_symbol": caller.symbol, "to_symbol": callee.symbol,
                           "relation": relation, "basis": "static", "path": caller.path, "line": call.get("line")})
-    result = SourceIndex(project_id, revision, binding, texts, symbols, edges, list(dict.fromkeys(warnings)), dict(aliases), not warnings)
+    module_edges = []
+    module_seen = set()
+    for path, bindings in imports_by_file.items():
+        from_modules = [s for s in by_path[path] if s.symbol == "<module>" and s.parse_quality == "static"]
+        for item in bindings:
+            line = item.get("line")
+            if type(line) is not int:
+                continue
+            origins = [s for s in from_modules if s.start_line <= line <= s.end_line]
+            paths = _module_candidates(path, item["spec"], bool(item.get("python")), set(by_path))
+            if len(paths) != 1 or len(origins) != 1:
+                continue
+            destination = [s for s in by_path[paths[0]] if s.symbol == "<module>" and s.parse_quality == "static"]
+            if len(destination) != 1:
+                continue
+            origin, imported = origins[0], destination[0]
+            key_edge = (origin.ref_id, imported.ref_id, line, "module_import")
+            if key_edge in module_seen:
+                continue
+            module_seen.add(key_edge)
+            module_edges.append({"edge_id": stable_id("edge", project_id, revision, *key_edge),
+                "from_ref_id": origin.ref_id, "to_ref_id": imported.ref_id,
+                "from_symbol": origin.symbol, "to_symbol": imported.symbol, "relation": "module_import",
+                "basis": "static", "path": origin.path, "line": line})
+            if len(module_edges) >= 2000:
+                warnings.append("模块导入关系达到预算，检测可能不完整。")
+                break
+        if len(module_edges) >= 2000:
+            break
+    result = SourceIndex(project_id, revision, binding, texts, symbols, edges, list(dict.fromkeys(warnings)),
+                         dict(aliases), not warnings, module_edges, express_metadata,
+                         {path: expected for path, expected, _size in fingerprint})
     with _CACHE_LOCK:
         _CACHE[key] = result
         _CACHE.move_to_end(key)

@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import sol
 from . import local_analysis as la
+from .model_dispatch import inline_adapter
 from .model_gateway import GatewayError, model_call_lock
 from .v2_common import connect, data_dir, error, new_id, utc_now
 
@@ -31,6 +32,7 @@ _ALLOWED_FIELDS = [
     "已选需求原文小段（脱敏）", "已确认需求规则、少量独立数值预期输入（排除敏感字段及文本值）和显式测试目标",
     "已证实失败的预期/实际、步骤与证据标识（不含原图和原始响应）",
     "当前快照候选源码最小脱敏片段和已发现的关联路径",
+    "仅另行选择时附带最小可核验运行时元数据；该摘要不附日志、端点、正文、源码或服务片段标签。",
 ]
 _TASKS: dict[tuple[str, str], asyncio.Task] = {}
 
@@ -70,6 +72,7 @@ class AnalysisRequest(Strict):
     related_job_id: str | None = Field(default=None, max_length=120)
     provider: Literal["local", "sol"] = "local"
     cloud_consent: bool = False
+    include_runtime_trace: bool = False
     preview_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
@@ -110,7 +113,7 @@ def _permitted(req):
 
 
 def _settings(req):
-    return sol.SolSettings.configured() if req.provider == "sol" else la.LocalSettings.configured()
+    return inline_adapter(req.provider).configured()
 
 
 def _authorized(project_id: str) -> bool:
@@ -177,6 +180,7 @@ def _status(row) -> dict:
     item["evidence_ids"] = sorted({
         e for row in item["facts"] + item["hypotheses"] + item["suggestions"] for e in row["evidence_ids"]
     })
+    item["trace_evidence_ids"] = output.get("trace_evidence_ids", [])
     item["limitations"] = limitations + [x for x in output.get("limitations", []) if x not in limitations]
     item["expand_regression"] = output.get("expand_regression", False)
     item["advisory_only"] = True
@@ -738,7 +742,43 @@ def _budget(task: str, data: dict, omissions: list[str]) -> None:
             omissions.append("上下文预算限制：部分输入已省略；可拆分后另行分析。")
 
 
+def _optional_trace(req: AnalysisRequest, data: dict, case_id, omissions: list[str], policy: dict) -> dict:
+    """Attach strict metadata only if it fits without evicting baseline input."""
+    if policy["mode"] != "model":
+        omissions.append("当前分析仅记录程序事实或已受阻；运行时摘要未纳入模型输入。")
+        return {"status": "not_sent", "proof": {}}
+    from .agent_trace_summary import collect
+    summary = collect(req.run_id, req.project_id, req.revision, case_id,
+                      [row["case_id"] for row in data.get("cases", [])])
+    omissions.extend(summary["limitations"])
+    rows, proof = summary["rows"], summary["evidence"]
+    if not rows or len(proof) != 1:
+        return {"status": "unavailable", "proof": {}}
+    eid = next(iter(proof))
+    service = [r for r in rows if r.get("kind") == "service_reported_span"]
+    client = [r for r in rows if r.get("kind") != "service_reported_span"]
+    alternatives = [rows]
+    if service:
+        # Keep a verified service summary if possible, but never trim any of
+        # the baseline observations, source candidates or T5 paths for it.
+        alternatives += [client[:1] + service, service, client]
+    alternatives += [[row] for row in client]
+    for subset in alternatives:
+        if not subset:
+            continue
+        candidate = [{**row, "evidence_id": eid} for row in subset]
+        if la.fits(req.task, {**data, "trace_summary": candidate}):
+            data["trace_summary"] = candidate
+            if len(subset) < len(rows):
+                omissions.append("运行时摘要受预算限制，仅发送部分记录；原分析证据未删减。")
+            return {"status": "included", "proof": proof}
+    omissions.append("运行时摘要超出输入预算；未纳入，原分析证据未删减。")
+    return {"status": "budget_omitted", "proof": {}}
+
+
 def _prepare(req: AnalysisRequest):
+    if req.include_runtime_trace and req.task not in {"T3", "T5"}:
+        error(422, "TRACE_NOT_APPLICABLE", "仅 T3 和 T5 接受可选运行时摘要。")
     data, case_id, omissions, identity = _build(req)
     policy: dict = {"mode": "model"}
     if req.task in ("T3", "T4", "T5"):
@@ -758,10 +798,14 @@ def _prepare(req: AnalysisRequest):
         policy["relations_truncated"] = True
     if req.task in ("T3", "T4", "T5"):
         identity["safety_policy"] = policy
+    if req.include_runtime_trace:
+        trace = _optional_trace(req, data, case_id, omissions, policy)
+        identity["runtime_trace"] = trace
+        policy["trace_status"] = trace["status"]
     omissions = list(dict.fromkeys(omissions))
     if req.provider == "sol":
         identity["cloud"] = [sol.MODEL, sol.PROTOCOL]
-    input_digest = la.digest({"identity": identity, "input": data, "prompt": la.prompt(req.task)})
+    input_digest = la.digest({"identity": identity, "input": data, "prompt": la.prompt(req.task, data)})
     settings = None
     if policy["mode"] == "model":
         try:
@@ -797,11 +841,18 @@ def preview(req: AnalysisRequest):
             "input": data, "model_input": model_input, "reference_aliases": aliases,
             "input_bytes": la.input_size(req.task, data) if mode == "model" else 0,
             "preview_digest": input_digest, "omissions": omissions, "model": sol.MODEL if req.provider == "sol" else la.MODEL,
-            "local_only": req.provider == "local", "limitations": limitations}
+            "local_only": req.provider == "local", "limitations": limitations,
+            "trace_status": policy.get("trace_status", "not_requested"), "trace_summary": model_input.get("trace_summary", [])}
 
 
 def _postvalidate(task: str, data: dict, output: dict, project_id: str, policy: dict | None = None) -> dict:
     policy = policy or {}
+    if "trace_evidence_ids" in output:
+        known = {r["evidence_id"] for r in data.get("trace_summary", [])}
+        refs = output["trace_evidence_ids"]
+        if (task not in {"T3", "T5"} or not known or not isinstance(refs, list) or len(refs) > 1
+                or any(not isinstance(eid, str) or eid not in known for eid in refs)):
+            raise GatewayError("运行时摘要引用缺失或不属于本次已核验范围。")
     if task == "T1":
         for rule in output["rules"]:
             rule["rule_id"] = new_id("rule")
@@ -879,8 +930,7 @@ async def _execute(job_id: str, req: AnalysisRequest, data: dict, settings: la.L
                 return
             def parsing():
                 _job_update(job_id, {"phase": "parsing"}, ("running",))
-            request_model = sol.request_sol if req.provider == "sol" else la.request_local
-            result = await request_model(settings, req.task, data, on_parsing=parsing)
+            result = await inline_adapter(req.provider).request(settings, req.task, data, on_parsing=parsing)
             output = _postvalidate(req.task, data, result.output, req.project_id, policy)
             if req.task in {"T3", "T4", "T5"}:
                 _, _, _, current_digest, _, fitted, _ = _prepare(req)
@@ -910,6 +960,8 @@ async def submit(req: AnalysisRequest):
     _project(req.project_id, req.revision)
     if not _permitted(req):
         error(403, "ANALYSIS_NOT_AUTHORIZED", "未授权分析。云端任务需启用 Sol 并逐次确认预览。")
+    if req.include_runtime_trace and not req.preview_digest:
+        error(422, "TRACE_PREVIEW_REQUIRED", "附带运行时摘要前需确认本次精确预览。")
     data, case_id, omissions, input_digest, settings, fitted, policy = _prepare(req)
     mode = policy["mode"]
     if req.preview_digest and req.preview_digest != input_digest:

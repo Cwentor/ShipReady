@@ -28,6 +28,13 @@ _ASSERT_FIELDS = {"assertion_id", "kind", "target", "target_id", "test_id", "exp
 _DEFINITION = {"project_id", "title", "requirement_refs", "preconditions", "steps", "assertions", "oracle_source", "cleanup", "trace_policy"}
 _MAX_JSON = 256 * 1024
 _MAX_CASES = 200
+_GENERATED_ORACLE_KIND = "shipready_scenario_v1"
+
+
+def is_generated_case(definition: dict) -> bool:
+    oracle = definition.get("oracle_source")
+    return isinstance(oracle, dict) and oracle.get("kind") == _GENERATED_ORACLE_KIND
+
 
 def _canonical(value: Any) -> str:
     try:
@@ -323,11 +330,25 @@ def _insert(conn, d: dict, case_id: str, version: int) -> dict:
                  (case_id, version, d["project_id"], _canonical(d), "draft", rule_digest(d), utc_now()))
     return _row(_load(conn, case_id, version))
 
-def create_case(payload: dict) -> dict:
+def create_case(payload: dict, *, deduplicate_generated: bool = False) -> dict:
     d = validate_draft(payload)
+    _require(is_generated_case(d) == deduplicate_generated,
+             "生成用例须来自已核验的场景预览；其他用例不能声明生成来源。", "oracle_source")
     _check_project(d["project_id"])
     with _db() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
+        if deduplicate_generated:
+            from .v2_scenarios import validate_scenario_review
+            validate_scenario_review(conn, d)
+            # Repeated or simultaneous saves share one draft. A retired old
+            # version is not revived, and no existing case is overwritten.
+            existing = conn.execute("""SELECT c.* FROM v2_cases c
+                WHERE c.project_id=? AND c.rule_digest=? AND c.review_state!='retired'
+                AND NOT EXISTS (SELECT 1 FROM v2_cases newer WHERE newer.case_id=c.case_id
+                                AND newer.case_version>c.case_version)
+                ORDER BY c.case_id LIMIT 1""", (d["project_id"], rule_digest(d))).fetchone()
+            if existing is not None:
+                return _row(existing)
         count = conn.execute("SELECT count(DISTINCT case_id) FROM v2_cases WHERE project_id=?", (d["project_id"],)).fetchone()[0]
         if count >= _MAX_CASES:
             error(409, "CASE_LIMIT", "该项目达到用例数量上限。")
@@ -369,7 +390,9 @@ def cases_import(payload: dict = Body(...)) -> dict:
     definitions = []
     for row in rows:
         _require(isinstance(row, dict), "批量用例必须为对象。", "cases")
-        definitions.append(validate_draft({**row, "project_id": project_id}))
+        definition = validate_draft({**row, "project_id": project_id})
+        _require(not is_generated_case(definition), "生成用例绑定原项目快照和规则，请从场景预览重新草拟。", "oracle_source")
+        definitions.append(definition)
     with _db() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         count = conn.execute("SELECT count(DISTINCT case_id) FROM v2_cases WHERE project_id=?", (project_id,)).fetchone()[0]
@@ -444,6 +467,9 @@ def case_edit(case_id: str, payload: dict = Body(...)) -> dict:
             error(409, "STALE_CASE", "用例已更新，请重新读取后再编辑。")
         _require("project_id" not in info or info["project_id"] == old["project_id"], "不可迁移用例到其它项目。")
         definition = validate_draft({**{k: old[k] for k in _DEFINITION if k in old}, **info})
+        if is_generated_case(old) or is_generated_case(definition):
+            _require(is_generated_case(old) and is_generated_case(definition) and rule_digest(definition) == old["rule_digest"],
+                     "生成用例只可修改名称；变更来源、步骤或预期须更新独立规则后重新草拟。", "oracle_source")
         if old["case_version"] >= 200:
             error(409, "CASE_VERSION_LIMIT", "该用例达到版本数上限。")
         return _insert(conn, definition, case_id, old["case_version"]+1)
@@ -470,6 +496,9 @@ def _review(case_id: str, payload: dict, state: str) -> dict:
             if row["review_state"] == "retired":
                 error(409, "CASE_RETIRED", "已停用版本不可再次批准，请派生草稿。")
             _validate_approval(row)
+            if is_generated_case(row):
+                from .v2_scenarios import validate_scenario_review
+                validate_scenario_review(conn, row)
         if row["review_state"] != state:
             conn.execute("UPDATE v2_cases SET review_state=?, reviewed_at=? WHERE case_id=? AND case_version=?",
                          (state, utc_now(), case_id, row["case_version"]))

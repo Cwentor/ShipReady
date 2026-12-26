@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import V2ProjectImport from './V2ProjectImport.vue'
 import V2CaseEditor from './V2CaseEditor.vue'
@@ -7,10 +7,14 @@ import V2RunView from './V2RunView.vue'
 import V2Analysis from './V2Analysis.vue'
 import V2Knowledge from './V2Knowledge.vue'
 import V2ApiCoverage from './V2ApiCoverage.vue'
+import V2Environment from './V2Environment.vue'
+import V2ProjectProfile from './V2ProjectProfile.vue'
+import V2Scenarios from './V2Scenarios.vue'
+import V2SourceGraph from './V2SourceGraph.vue'
 import { active, errorText, formatDate, modes, query, read, short, showValue, statusLabel, targetLabel, tone, v2, v2Case, v2Project, v2Revision, v2Run, write } from './v2Api'
 import type { AnalysisTask, CaseDefinition, CaseVersion, ProjectRevision, Run, RunEvent } from './v2Api'
 const emit=defineEmits<{ legacy:[] }>()
-const sections={project:'01 项目与快照',cases:'02 用例与审核',run:'03 执行与复核',analysis:'04 AI',knowledge:'05 业务规则与覆盖',apiCoverage:'06 接口目录与覆盖'}
+const sections={project:'01 项目与快照',cases:'02 用例与审核',run:'03 执行与复核',analysis:'04 AI',knowledge:'05 业务规则与覆盖',apiCoverage:'06 接口目录与覆盖',environment:'07 环境自检'}
 type Section=keyof typeof sections
 const section=ref<Section>('project')
 const projects=ref<ProjectRevision[]>([])
@@ -62,7 +66,12 @@ let scope=0, runToken=0, revisionToken=0, fileToken=0, historyToken=0
 let events:EventSource|undefined, timer:number|undefined
 let refreshing:number|undefined
 let loadToken=0
-const canRun=computed(()=>!!project.value?.can_run&&validSelection.value.length>0&&validSelection.value.length<=30&&!busy.value&&!scopeLoading.value)
+const confirmScenarioIsolation=ref(false)
+const serviceScope=computed(()=>project.value?.mode==='service'||project.value?.mode==='combined')
+const generatedCase=(c:CaseVersion)=>typeof c.oracle_source==='object'&&c.oracle_source!==null&&c.oracle_source.kind==='shipready_scenario_v1'
+const generatedScenarioSelected=computed(()=>serviceScope.value&&approved.value.some(c=>validSelection.value.includes(c.case_id)&&generatedCase(c)))
+watch([projectId,revisionId,()=>selectedCaseIds.value.join('|')],()=>{confirmScenarioIsolation.value=false})
+const canRun=computed(()=>!!project.value?.can_run&&validSelection.value.length>0&&validSelection.value.length<=30&&!busy.value&&!scopeLoading.value&&(!generatedScenarioSelected.value||confirmScenarioIsolation.value))
 const pathLabel=(reason:string)=>({DEPENDENCY_CACHE_OR_PRIVATE_DIRECTORY:'依赖、缓存或私有目录',SENSITIVE_FILE:'敏感文件',GENERATED_CACHE:'生成缓存'} as Record<string,string>)[reason]||reason
 function chooseSection(value:Section){section.value=value;notice.value=''}
 function closeStream(){
@@ -254,7 +263,8 @@ async function startRun(ids=validSelection.value,versions?:Record<string,number>
  busy.value=true;error.value='';notice.value=''
  try{
   const case_versions=versions||Object.fromEntries(approved.value.filter(c=>ids.includes(c.case_id)).map(c=>[c.case_id,c.case_version]))
-  const created=await write<Run>(v2+'/runs',{project_id:id,revision:rev,case_ids:ids.slice(),case_versions})
+  const isolated=serviceScope.value&&confirmScenarioIsolation.value;confirmScenarioIsolation.value=false
+  const created=await write<Run>(v2+'/runs',{project_id:id,revision:rev,case_ids:ids.slice(),case_versions,...(isolated?{confirm_scenario_isolated_target:true}:{})})
   if(captured===scope&&id===projectId.value)await selectRun(created.run_id,created)
  }catch(err){if(captured===scope)error.value=errorText(err)}
  finally{if(captured===scope)busy.value=false}
@@ -299,9 +309,10 @@ onUnmounted(()=>{++scope;++loadToken;++runToken;++revisionToken;++fileToken;++hi
     </nav>
    </aside>
    <main class="v2-main">
-    <nav class="v2-nav" aria-label="验收操作流程"><button v-for="(label,key) in sections" :key="key" :aria-current="section===key?'step':undefined" :disabled="key!=='project'&&!projectId" @click="chooseSection(key)">{{label}}</button></nav>
+    <nav class="v2-nav" aria-label="验收操作流程"><button v-for="(label,key) in sections" :key="key" :aria-current="section===key?'step':undefined" :disabled="key!=='project'&&key!=='environment'&&!projectId" @click="chooseSection(key)">{{label}}</button></nav>
     <p v-if="error" class="v2-error" role="alert">{{error}}</p><p v-if="notice" class="v2-notice" role="status">{{notice}}</p>
     <section v-if="scopeLoading" class="v2-panel" role="status">正在读取所选项目…</section>
+    <V2Environment v-else-if="section==='environment'" :key="projectId" :project-id="projectId"/>
     <template v-else-if="!project">
      <section class="v2-panel v2-empty"><p class="eyebrow">SHIPREADY / V2</p><h1>从项目快照开始，以真实证据验收。</h1><p>导入多文件目录、ZIP、单页或登记本机服务，编写独立断言并人工批准。运行结果固定到版本，失败可定位源码、解释影响并复测。</p><button class="button button-main" @click="projectImport?.open()">导入第一个项目</button><p class="v2-muted">原有内置样例、单页项目和运行历史在经典工作台继续使用。</p></section>
     </template>
@@ -315,26 +326,29 @@ onUnmounted(()=>{++scope;++loadToken;++runToken;++revisionToken;++fileToken;++hi
        <div v-if="project.missing.length" class="v2-notice"><strong>识别缺口</strong><ul><li v-for="item in project.missing" :key="item">{{item}}</li></ul></div>
        <details v-if="project.ignored.length" open><summary>忽略项与原因（{{project.ignored.length}}）</summary><ul class="v2-pathlist"><li v-for="item in project.ignored" :key="item.path">{{item.path}} · {{pathLabel(item.reason)}}</li></ul></details>
       </section>
+      <V2ProjectProfile :key="projectId+':'+revisionId" :project="project" @configure="latest && projectImport?.open(latest)" @cases="chooseSection('cases')"/>
+      <V2SourceGraph :key="projectId+':'+revisionId" :project="project"/>
       <section class="v2-panel"><div class="v2-row v2-between"><h3>不可变版本历史</h3><button class="button button-quiet" :disabled="!latest" @click="projectImport?.open(latest)">导入新版本</button></div><div class="v2-list-row" v-for="(item,index) in revisions" :key="item.revision"><div><strong class="v2-wrap">{{item.revision}}</strong><small>{{index===0?'最新':'历史'}} · {{formatDate(item.created_at)}} · {{item.files.length}} 文件</small></div><button class="button button-quiet" :disabled="revisionId===item.revision" @click="chooseRevision(item.revision)">{{revisionId===item.revision?'当前目标':'选择此快照'}}</button></div>
        <button v-if="project.parent_revision" class="button button-quiet" :disabled="diffBusy" @click="diff">{{diffBusy?'读取差异…':'与父版本比较文件差异'}}</button><p v-if="diffError" class="v2-error" role="alert">{{diffError}}</p><div v-if="versionDiff" class="v2-form-grid"><div v-for="(kind,key) in {added:'新增',deleted:'删除',changed:'变更'}" :key="key"><h4>{{kind}}（{{versionDiff[key as 'added'|'deleted'|'changed'].length}}）</h4><ul class="v2-pathlist"><li v-for="path in versionDiff[key as 'added'|'deleted'|'changed']" :key="path">{{path}}</li></ul></div></div>
       </section>
       <section v-if="project.files.length" class="v2-panel"><h3>只读源码快照</h3><p class="v2-muted">源文件属于已选版本；仅展示后端验证的 UTF-8 文本，不加载或执行其中代码。</p><div class="v2-diagnostic-grid"><nav class="v2-file-list" aria-label="快照文件"><button v-for="item in project.files" :key="item.path" class="v2-file-button" :aria-pressed="selectedFile===item.path" @click="showFile(item.path)">{{item.path}} <small>{{item.size}} B</small></button></nav><div><p v-if="fileBusy" class="v2-muted">读取快照文本…</p><p v-if="fileError" class="v2-error" role="alert">{{fileError}}</p><div v-if="fileContent" class="v2-code-view"><p class="v2-wrap">{{fileContent.path}} · {{short(fileContent.sha256)}}</p><pre><span v-for="(line,index) in fileContent.content.split('\n')" :key="index" class="v2-code-line"><b>{{index+1}}</b><code>{{line}}</code></span></pre></div><p v-else-if="!fileBusy&&!fileError" class="v2-muted">选择快照中的文件。</p></div></div></section>
      </template>
      <template v-if="section==='cases'">
+      <V2Scenarios :key="projectId+':'+revisionId" :project="project" :run-id="run?.revision===revisionId?run.run_id:null" @draft-created="saved"/>
       <section class="v2-panel"><div class="v2-row v2-between"><h2>独立用例规则</h2><span class="badge">{{approved.length}} 已批准 / {{cases.length}} 用例</span></div><p class="v2-muted">草稿不能执行；必须依据独立需求及预期值人工批准。任何修改派生新版本，历史规则仍可追溯。</p><div class="v2-row v2-actions"><button class="button button-main" @click="newCase()">创建用例草稿</button><button class="button button-quiet" @click="bulkOpen">批量导入 JSON</button><a class="button button-quiet" :href="v2+'/cases/export'+query({project_id:projectId})" download="shipready-cases.json">导出 JSON</a><button class="button button-quiet" @click="analyze()">AI 起草需求及用例</button></div>
        <p v-if="!cases.length" class="v2-muted">暂无用例；先创建或导入草稿。</p>
        <article class="v2-subpanel" v-for="item in cases" :key="item.case_id">
         <div class="v2-row v2-between"><h3>{{item.title}} · v{{item.case_version}}</h3><span class="badge" :data-tone="tone(item.review_state)">{{statusLabel(item.review_state)}}</span></div>
         <p class="v2-muted">{{item.steps.length}} 步骤 · {{item.assertions.length}} 断言 · 规则摘要 {{short(item.rule_digest)}}</p>
         <details><summary>需求、依据及断言</summary><dl class="v2-definition"><dt>需求引用</dt><dd>{{showValue(item.requirement_refs)}}</dd><dt>独立预期来源</dt><dd>{{showValue(item.oracle_source)}}</dd><dt>前置条件</dt><dd>{{item.preconditions.join('；')||'—'}}</dd><dt>清理策略</dt><dd>{{item.cleanup||'—'}}</dd></dl><ul><li v-for="a in item.assertions" :key="a.assertion_id">{{a.kind}} · {{targetLabel(a.target)}} · {{showValue(a.expected,a.kind)}}</li></ul></details>
-        <div class="v2-row v2-actions"><button v-if="item.review_state==='draft'" class="button button-main" @click="review(item,'approve')">人工批准</button><button class="button button-quiet" @click="editCase(item)">编辑新版本</button><button class="button button-quiet" :disabled="busy" @click="duplicate(item)">复制草稿</button><button class="button button-quiet" @click="loadHistory(item)">版本历史</button><button v-if="item.review_state!=='retired'" class="button button-quiet" @click="review(item,'retire')">停用版本</button></div>
+        <div class="v2-row v2-actions"><button v-if="item.review_state==='draft'" class="button button-main" @click="review(item,'approve')">人工批准</button><button class="button button-quiet" @click="editCase(item)">编辑新版本</button><button v-if="!generatedCase(item)" class="button button-quiet" :disabled="busy" @click="duplicate(item)">复制草稿</button><small v-else class="v2-muted">生成场景须从批准的预期重新生成，不复制依据。</small><button class="button button-quiet" @click="loadHistory(item)">版本历史</button><button v-if="item.review_state!=='retired'" class="button button-quiet" @click="review(item,'retire')">停用版本</button></div>
        </article>
-       <section v-if="historyId" class="v2-subpanel"><div class="v2-row v2-between"><h3>用例版本历史</h3><button class="button button-quiet" @click="historyId=''">关闭历史</button></div><p v-if="historyBusy">正在读取历史…</p><template v-else><label>固定用例版本<select v-model.number="historyVersion"><option v-for="h in histories" :key="h.case_version" :value="h.case_version">v{{h.case_version}} · {{statusLabel(h.review_state)}} · {{formatDate(h.created_at)}}</option></select></label><div v-if="historyCase"><p>规则摘要：{{short(historyCase.rule_digest)}}</p><pre class="v2-json">{{JSON.stringify({requirement_refs:historyCase.requirement_refs,oracle_source:historyCase.oracle_source,steps:historyCase.steps,assertions:historyCase.assertions},null,2)}}</pre><div class="v2-row v2-actions"><button v-if="historyCase.review_state==='draft'" class="button button-quiet" @click="review(historyCase,'approve')">批准历史版本</button><button class="button button-quiet" @click="duplicate(historyCase)">复制此版本为草稿</button></div></div></template></section>
+       <section v-if="historyId" class="v2-subpanel"><div class="v2-row v2-between"><h3>用例版本历史</h3><button class="button button-quiet" @click="historyId=''">关闭历史</button></div><p v-if="historyBusy">正在读取历史…</p><template v-else><label>固定用例版本<select v-model.number="historyVersion"><option v-for="h in histories" :key="h.case_version" :value="h.case_version">v{{h.case_version}} · {{statusLabel(h.review_state)}} · {{formatDate(h.created_at)}}</option></select></label><div v-if="historyCase"><p>规则摘要：{{short(historyCase.rule_digest)}}</p><pre class="v2-json">{{JSON.stringify({requirement_refs:historyCase.requirement_refs,oracle_source:historyCase.oracle_source,steps:historyCase.steps,assertions:historyCase.assertions},null,2)}}</pre><div class="v2-row v2-actions"><button v-if="historyCase.review_state==='draft'" class="button button-quiet" @click="review(historyCase,'approve')">批准历史版本</button><button v-if="!generatedCase(historyCase)" class="button button-quiet" @click="duplicate(historyCase)">复制此版本为草稿</button></div></div></template></section>
       </section>
       <section class="v2-panel"><h3>下一步：选择用例并执行</h3><p class="v2-muted">当前选中的项目快照会固定到新运行。仅显示最新已批准用例，需历史版本复测可在关联影响中选择。</p><button class="button button-main" @click="chooseSection('run')">进入执行与复核</button></section>
      </template>
      <template v-if="section==='run'">
-      <section class="v2-panel" aria-label="新建功能验收"><h2>新建功能验收</h2><p class="v2-muted">固定目标快照：{{short(project.revision)}} · 不调用 AI · 仅执行人工批准规则。</p><p v-if="!project.can_run" class="v2-notice">此版本尚不可执行，请回项目页查看缺口。</p><div class="v2-row v2-actions"><button class="button button-quiet" :disabled="!approved.length" @click="selectedCaseIds=approved.map(c=>c.case_id).slice(0,30)">全选已批准（最多 30）</button><button class="button button-quiet" @click="selectedCaseIds=[]">清空选择</button></div><div class="v2-checkgroup v2-column"><label v-for="item in approved" :key="item.case_id" class="v2-check"><input type="checkbox" :value="item.case_id" v-model="selectedCaseIds"/>{{item.title}} · v{{item.case_version}}</label><p v-if="!approved.length" class="v2-muted">暂无已批准的最新用例。</p></div><button class="button button-main" :disabled="!canRun" @click="startRun()">{{busy?'正在提交…':'运行 '+validSelection.length+' 个用例'}}</button></section>
+      <section class="v2-panel" aria-label="新建功能验收"><h2>新建功能验收</h2><p class="v2-muted">固定目标快照：{{short(project.revision)}} · 不调用 AI · 仅执行人工批准规则。</p><p v-if="!project.can_run" class="v2-notice">此版本尚不可执行，请回项目页查看缺口。</p><div class="v2-row v2-actions"><button class="button button-quiet" :disabled="!approved.length" @click="selectedCaseIds=approved.map(c=>c.case_id).slice(0,30)">全选已批准（最多 30）</button><button class="button button-quiet" @click="selectedCaseIds=[]">清空选择</button></div><div class="v2-checkgroup v2-column"><label v-for="item in approved" :key="item.case_id" class="v2-check"><input type="checkbox" :value="item.case_id" v-model="selectedCaseIds"/>{{item.title}} · v{{item.case_version}}</label><p v-if="!approved.length" class="v2-muted">暂无已批准的最新用例。</p></div><label v-if="serviceScope" class="v2-check"><input type="checkbox" v-model="confirmScenarioIsolation"/> 确认本次目标为已授权的独立测试服务及测试数据；生成场景用例执行需勾选（每次运行重新确认）。</label><button class="button button-main" :disabled="!canRun" @click="startRun()">{{busy?'正在提交…':'运行 '+validSelection.length+' 个用例'}}</button></section>
       <V2RunView v-if="run" :key="run.run_id" :run="run" :runs="runs" :project-cases="cases" :target-revision="project" :busy="busy" :stream="stream" @cancel="cancel" @retest="startRun" @analyze="analyze"/>
       <p v-else class="v2-muted">没有选中验收运行。</p>
      </template>

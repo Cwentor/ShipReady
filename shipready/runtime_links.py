@@ -7,23 +7,16 @@ snapshot symbols are examined.
 """
 from __future__ import annotations
 
-import ast
 from collections import Counter, defaultdict
-from dataclasses import dataclass
 import re
-from pathlib import PurePosixPath
-from urllib.parse import unquote
 from typing import Any
 
 from .source_index import SourceIndex, stable_id, digest
+from .source_routes import _METHODS, _path, _pattern, _matches, route_catalogue
 from .impact import case_targets
 
-_METHODS = frozenset({"GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"})
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", re.ASCII)
 _HASH = re.compile(r"[a-f0-9]{64}\Z", re.ASCII)
-_PARAM = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::(str|int|float|uuid|path))?\}\Z")
-_FLASK_PARAM = re.compile(r"<(?:(string|int|float|uuid|path):)?([A-Za-z_][A-Za-z0-9_]*)>\Z")
-_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 _HTTP = frozenset({"request_start","upstream_start","upstream_response","request_response","request_finished",
                    "request_failed","request_blocked","redirect_blocked","upstream_error",
                    "api_request","api_response","api_finished","api_failed"})
@@ -34,288 +27,11 @@ _MAX_LINKS = 450
 _MAX_RELATIONS = 250
 _MAX_BACKEND_RELATIONS = 300
 _BACKEND_EVENTS = frozenset({"backend_trace_received","backend_trace_missing","backend_trace_invalid","backend_span"})
-_MAX_ROUTES = 1000
 _MAX_EVENT_CANDIDATES = 12
 
 
 def _id(v):
     return isinstance(v,str) and _ID.fullmatch(v) is not None
-
-
-def _path(value, *, declaration=False):
-    """Normalize one unambiguous path; never turn redacted/redirect data into a path."""
-    if not isinstance(value,str) or not value.startswith("/") or value.startswith("//") or len(value)>520:
-        return None
-    if any(c in value for c in "\\?#\x00") or "//" in value:
-        return None
-    # Ambiguous URL normalization, encoded separators, double encoding, or
-    # malformed UTF-8 can be interpreted differently by servers/proxies.
-    if re.search(r"%(?![a-fA-F0-9]{2})|%2[fF]|%5[cC]|%25|%3[fF]|%23|%00|%2[eE]|%7[bBdD]|%3[cCeE]",value):
-        return None
-    try:
-        decoded=unquote(value,errors="strict")
-    except (UnicodeError,ValueError):
-        return None
-    if decoded.startswith("//") or "//" in decoded or any(c in decoded for c in "\\?#\x00%") or \
-            any(ord(c)<32 or ord(c)==127 or c.isspace() for c in decoded):
-        return None
-    if any(s in {".",".."} for s in decoded.split("/")):
-        return None
-    if not declaration and any(c in decoded for c in "{}<>"):return None
-    return decoded
-
-
-def _pattern(value):
-    p=_path(value,declaration=True)
-    if p is None:return None
-    bits=p[1:].split("/")
-    result=[]
-    for i,seg in enumerate(bits):
-        param=_PARAM.fullmatch(seg)
-        flask=_FLASK_PARAM.fullmatch(seg)
-        if param:
-            name,typ=param.groups();typ=typ or "str"
-        elif flask:
-            typ,name=flask.groups();typ={"string":"str"}.get(typ,typ) or "str"
-        else:
-            if any(c in seg for c in "{}<>"):return None
-            result.append(("literal",seg));continue
-        if typ=="path" and i!=len(bits)-1:return None
-        if any(t!="literal" and n==name for t,n in result):return None
-        result.append((typ,name))
-    return tuple(result)
-
-
-def _matches(pattern,path):
-    parts=path[1:].split("/")
-    for i,(typ,lit) in enumerate(pattern):
-        if typ=="path":return i<len(parts) and all(parts[i:])
-        if i>=len(parts):return False
-        val=parts[i]
-        if typ=="literal" and val!=lit:return False
-        if typ=="str" and not val:return False
-        if typ=="int" and not re.fullmatch(r"[0-9]+",val):return False
-        if typ=="float" and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?",val):return False
-        if typ=="uuid" and not _UUID.fullmatch(val):return False
-    return len(parts)==len(pattern)
-
-
-def _lit(node):
-    return node.value if isinstance(node,ast.Constant) and isinstance(node.value,str) else None
-
-
-def _kw(node,key):
-    rows=[kw.value for kw in node.keywords if kw.arg==key]
-    return rows[0] if len(rows)==1 else None
-
-
-def _dotted(node):
-    if isinstance(node,ast.Name):return node.id
-    if isinstance(node,ast.Attribute):
-        base=_dotted(node.value)
-        return base+"."+node.attr if base else None
-    return None
-
-
-def _join(prefix,path):
-    if not prefix:return path
-    if path=="/":return prefix+"/"
-    return prefix+path
-
-
-def _prefix(node):
-    if node is None:return ""
-    p=_lit(node)
-    if p=="":return ""
-    valid=_path(p)
-    return valid if valid and valid!="/" and not valid.endswith("/") else None
-
-
-@dataclass(frozen=True)
-class _Container:
-    kind:str
-    prefix:str | None
-
-
-@dataclass(frozen=True)
-class _Route:
-    ref_id:str
-    method:str
-    path:str
-    line:int
-    pattern:tuple
-    mounting_known:bool
-
-
-def _module_name(path):
-    raw=path[:-3].replace("/",".")
-    return raw[:-9] if raw.endswith(".__init__") else raw
-
-
-def _module_lookup(path,spec,level,modules):
-    if level:
-        here=_module_name(path)
-        package=here if path.endswith("/__init__.py") else here.rpartition(".")[0]
-        parts=package.split(".") if package else []
-        if level-1>len(parts):return None
-        parts=parts[:len(parts)-(level-1)]
-        if spec:parts.append(spec)
-        module=".".join(x for x in parts if x)
-    else:module=spec or ""
-    candidates=set(modules.get(module,[]))
-    if not level and not candidates:
-        candidates={p for n,ps in modules.items() if n.endswith("."+module) for p in ps}
-    return next(iter(candidates)) if len(candidates)==1 else None
-
-
-def _python_routes(index:SourceIndex):
-    """Resolve literal route decorators and simple local router mounts.
-
-    Framework imports + constructor assignment establish static declaration
-    intent, not registration or actual execution. Unknown/dynamic mounts are
-    not guessed. The old broad symbol targets remain unchanged for old users.
-    """
-    modules=defaultdict(list);trees={}
-    unknowns=[]
-    for path,text in index.texts.items():
-        if not path.endswith(".py"):continue
-        try:tree=ast.parse(text,filename=path)
-        except (SyntaxError,ValueError,RecursionError):
-            unknowns.append("存在无法解析的 Python 路由源码。");continue
-        trees[path]=tree;modules[_module_name(path)].append(path)
-    containers={};imports={};frameworks={}
-    for path,tree in trees.items():
-        imp={};fw={}
-        for st in tree.body:
-            if isinstance(st,ast.ImportFrom):
-                name=st.module or "";source=_module_lookup(path,name,st.level,modules)
-                for a in st.names:
-                    alias=a.asname or a.name
-                    if st.level==0 and name in {"fastapi","fastapi.routing","flask","flask.blueprints"} and a.name in {"FastAPI","APIRouter","Flask","Blueprint"}:
-                        fw[alias]=a.name
-                    elif source:imp[alias]=(source,a.name)
-            elif isinstance(st,ast.Import):
-                for a in st.names:
-                    alias=a.asname or a.name
-                    if a.name in {"fastapi","flask"}:fw[alias]=a.name
-                    else:
-                        target=_module_lookup(path,a.name,0,modules)
-                        if target:imp[alias]=(target,None)
-        frameworks[path]=fw;imports[path]=imp
-        for st in tree.body:
-            if isinstance(st,ast.Assign) and len(st.targets)==1 and isinstance(st.targets[0],ast.Name):
-                name=st.targets[0].id;call=st.value
-            elif isinstance(st,ast.AnnAssign) and isinstance(st.target,ast.Name):
-                name=st.target.id;call=st.value
-            else:continue
-            if not isinstance(call,ast.Call):continue
-            func=_dotted(call.func)
-            if not func:continue
-            cls=fw.get(func)
-            if not cls and "." in func:
-                base,attr=func.split(".",1)
-                if fw.get(base) in {"fastapi","flask"}:cls=attr
-            if cls not in {"FastAPI","APIRouter","Flask","Blueprint"}:continue
-            if cls=="APIRouter":prefix=_prefix(_kw(call,"prefix"))
-            elif cls=="Blueprint":prefix=_prefix(_kw(call,"url_prefix"))
-            elif cls=="FastAPI":
-                # root_path affects proxy deployment; static declaration is
-                # not enough to know a mounted root outside the application.
-                prefix="" if _kw(call,"root_path") is None else None
-            else:prefix=""
-            if any(k.arg is None for k in call.keywords):prefix=None
-            containers[(path,name)]=_Container(cls,prefix)
-    def resolve(path,node):
-        name=_dotted(node)
-        if not name:return None
-        if (path,name) in containers:return path,name
-        if name in imports[path]:
-            source,attr=imports[path][name]
-            if (source,attr) in containers:return source,attr
-        base,*tail=name.split(".")
-        if len(tail)==1 and base in imports[path]:
-            source,attr=imports[path][base]
-            if attr is None and (source,tail[0]) in containers:return source,tail[0]
-        return None
-    mounts=defaultdict(list);unknown_mounts=set()
-    for path,tree in trees.items():
-        # Only direct module-level calls: conditional application factories,
-        # loops and arbitrary dynamic registration are intentionally unknown.
-        for st in tree.body:
-            if not isinstance(st,ast.Expr) or not isinstance(st.value,ast.Call):continue
-            call=st.value
-            if not isinstance(call.func,ast.Attribute) or call.func.attr!="include_router":continue
-            owner=resolve(path,call.func.value)
-            child=resolve(path,call.args[0]) if call.args else None
-            if not owner or not child:
-                if child:unknown_mounts.add(child)
-                unknowns.append("存在未能静态解析的路由挂载。");continue
-            prefix=_prefix(_kw(call,"prefix"))
-            if prefix is None or any(k.arg is None for k in call.keywords):
-                unknown_mounts.add(child);unknowns.append("存在动态路由挂载前缀。");continue
-            mounts[child].append((owner,prefix))
-    def paths(key,trail=()):
-        if key in trail or len(trail)>=8:return []
-        c=containers.get(key)
-        if c is None or c.prefix is None or key in unknown_mounts:return []
-        if c.kind in {"FastAPI","Flask"}:return [(c.prefix,True)]
-        if mounts[key]:
-            results=[]
-            for owner,extra in mounts[key]:
-                for parent,known in paths(owner,trail+(key,)):
-                    results.append((parent+extra+c.prefix,known))
-                    if len(results)>12:return []
-            return results
-        # Declaration-only router, no proven registration path. It may be
-        # mounted dynamically; disclose that it is only a static candidate.
-        return [(c.prefix,False)]
-    refs=defaultdict(list)
-    for symbol in index.symbols.values():
-        if symbol.language=="python" and symbol.parse_quality=="static" and symbol.symbol!="<module>":
-            refs[(symbol.path,symbol.local_name)].append(symbol)
-    routes=[]
-    for path,tree in trees.items():
-        try:nodes=list(ast.walk(tree))
-        except (ValueError,RecursionError):continue
-        for fn in nodes:
-            if not isinstance(fn,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
-            symbol_rows=[s for s in refs[(path,fn.name)] if s.start_line<=fn.lineno<=s.end_line and s.end_line==fn.end_lineno]
-            if len(symbol_rows)!=1:continue
-            symbol=symbol_rows[0]
-            for dec in fn.decorator_list:
-                if not isinstance(dec,ast.Call) or not isinstance(dec.func,ast.Attribute):continue
-                verb=dec.func.attr
-                if verb.upper() not in _METHODS and verb not in {"route","api_route"}:continue
-                container=resolve(path,dec.func.value)
-                if container is None:
-                    unknowns.append("存在无法确认框架接收者的 HTTP 装饰器；未作为精确路由。");continue
-                raw=_lit(dec.args[0]) if dec.args else _lit(_kw(dec,"path") or _kw(dec,"rule"))
-                if raw is None:
-                    unknowns.append("存在动态 HTTP 路由声明，未猜测路径。");continue
-                if verb.upper() in _METHODS:methods=[verb.upper()]
-                else:
-                    method_node=_kw(dec,"methods")
-                    if method_node is None and verb=="route" and containers[container].kind in {"Flask","Blueprint"}:methods=["GET"]
-                    elif isinstance(method_node,(ast.List,ast.Tuple)):
-                        methods=[_lit(e) for e in method_node.elts]
-                        if not methods or any(not isinstance(x,str) or x.upper() not in _METHODS for x in methods):continue
-                        methods=[x.upper() for x in methods]
-                    else:
-                        unknowns.append("存在未声明精确 HTTP 方法的路由。");continue
-                prefixes=paths(container)
-                if not prefixes:
-                    unknowns.append("路由挂载前缀未能核实，未作精确路径关联。");continue
-                for prefix,mount_known in prefixes:
-                    full=_join(prefix,raw)
-                    pattern=_pattern(full)
-                    if pattern is None:
-                        unknowns.append("存在不支持或不明确的路由参数表达式。");continue
-                    for method in methods:
-                        routes.append(_Route(symbol.ref_id,method,full,dec.lineno,pattern,mount_known))
-                        if len(routes)>=_MAX_ROUTES:
-                            unknowns.append("静态路由索引已达预算。");return routes,unknowns
-    return routes,list(dict.fromkeys(unknowns))
-
 
 
 def _target_id(value):
@@ -669,7 +385,7 @@ def _backend_relations(events,run,case_map,trace,verified,request_valid,backend_
 
 
 def build_trace_links(index:SourceIndex, run:dict, cases:list[dict], trace:dict, *, verified_evidence_ids:set[str],
-                      backend_trace_authorized:bool=False)->dict:
+                      backend_trace_authorized:bool=False, service_prefix:str="/")->dict:
     """Create source candidates from a server-validated trace view.
 
     Caller verifies the actual evidence bytes and immutable source manifest.
@@ -709,7 +425,7 @@ def build_trace_links(index:SourceIndex, run:dict, cases:list[dict], trace:dict,
     if index.source_binding not in {"verified","unverified"} or run.get("source_binding") not in {None,index.source_binding}:
         unknowns.append("运行记录与快照的源码绑定状态不一致或明确不匹配；保留真实时序，不生成源码链接。")
         return result
-    routes,issues=_python_routes(index)
+    routes,issues=route_catalogue(index)
     unknowns.extend(issues)
     if not index.coverage_complete:unknowns.extend(index.limitations[:20])
     if any(s.request_dynamic for s in index.symbols.values()):
@@ -731,11 +447,12 @@ def build_trace_links(index:SourceIndex, run:dict, cases:list[dict], trace:dict,
     req_starts={key:next((e for e in rows if e.get("kind") in _START and e["event_id"] in request_valid),None)
                 for key,rows in request_groups.items()}
     links=[];seen=set()
-    def add(event,ref,kind,basis,line,*,parametric=False,mount_known=True,ambiguous=False,target=None):
+    def add(event,ref,kind,basis,line,*,parametric=False,mount_known=True,ambiguous=False,target=None,route=None):
         if len(links)>=_MAX_LINKS:return
         if ref.parse_quality!="static" or (line is not None and not ref.start_line<=line<=ref.end_line):return
         if digest(index.snippet(ref))!=ref.snippet_hash:return
-        key=(event["event_id"],ref.ref_id,kind,line)
+        route_site=(route.declaration_ref_id,route.declaration_line) if route is not None else None
+        key=(event["event_id"],ref.ref_id,kind,line,route_site)
         if key in seen:return
         seen.add(key)
         limits=["实际运行事件存在并已核验；源码匹配只是静态候选，不证明执行覆盖、后台函数调用或缺陷根因。"]
@@ -743,6 +460,8 @@ def build_trace_links(index:SourceIndex, run:dict, cases:list[dict], trace:dict,
             limits.append("HTTP 方法/路径与源码路由声明匹配，不证明实际服务注册或执行该函数。")
             if not mount_known:limits.append("该路由的完整运行挂载路径尚未核实。")
             if parametric:limits.append("按明确路径参数语法匹配；动态注册顺序未知。")
+            if route is not None and route.framework == "express":
+                limits.append("仅比较受支持的精确路径/参数；Express 大小写、严格横杠、重写及中间件顺序未知。")
         elif kind=="http_request_literal_candidate":
             limits.append("JS/TS 请求路径字面量匹配，尚未获取实际发起调用栈。")
         else:limits.append("DOM 目标的静态绑定匹配；仅引用符号范围，不虚构具体绑定行，也不证明该符号/其他元素实际执行。")
@@ -755,7 +474,7 @@ def build_trace_links(index:SourceIndex, run:dict, cases:list[dict], trace:dict,
                     "ambiguous_candidates" if ambiguous else "static_parameterized_candidate" if parametric else "static_exact_candidate")
         related=[]
         if target is not None:
-            related=[cid for cid,c in case_map.items() if target in case_targets(c)]
+            related=[cid for cid,c in case_map.items() if target in case_targets(c, service_prefix)]
         link={"link_id":stable_id("trace_link",index.project_id,index.revision,*key),"event_id":event["event_id"],
               "event_kind":event["kind"],"source_ref_id":ref.ref_id,"path":ref.path,"symbol":ref.symbol,
               "start_line":ref.start_line,"end_line":ref.end_line,"line":line,
@@ -769,6 +488,16 @@ def build_trace_links(index:SourceIndex, run:dict, cases:list[dict], trace:dict,
               "runtime_observation_verified":True,"coverage_confirmed":False,"backend_execution":"unknown",
               "blocked_or_redirected":blocked,
               "feature_id":stable_id("runtime_feature",index.project_id,index.revision,target) if target is not None else None}
+        if route is not None:
+            site=index.symbols.get(route.declaration_ref_id)
+            if site is None or site.path!=route.declaration_path or not site.start_line<=route.declaration_line<=site.end_line or \
+                    digest(index.snippet(site))!=site.snippet_hash:
+                return
+            if site.ref_id!=ref.ref_id:
+                link["line_kind"]="static_handler_entry"
+            link["route_contract"]={"method":route.method,"route_pattern":route.path,"framework":route.framework,
+                "mount_static":route.mounting_known,"declaration_ref_id":site.ref_id,"declaration_path":site.path,
+                "declaration_line":route.declaration_line,"declaration_snippet_hash":site.snippet_hash}
         links.append(link)
     unsupported_http=False;withheld=False;ambiguous=False
     for event in events:
@@ -799,13 +528,13 @@ def build_trace_links(index:SourceIndex, run:dict, cases:list[dict], trace:dict,
                 # upstream/direct API observation before linking routes.
                 if kind=="request_response" and run.get("mode") not in {"service","combined"}:continue
                 matches=[r for r in route_lookup.get(method,[]) if _matches(r.pattern,path)]
-                multi=len({(r.ref_id,r.line,r.path) for r in matches})>1
+                multi=len({(r.ref_id,r.declaration_ref_id,r.declaration_line,r.path) for r in matches})>1
                 if multi:ambiguous=True
                 for route in matches[:_MAX_EVENT_CANDIDATES]:
                     if route.ref_id not in index.symbols:continue
                     add(event,index.symbols[route.ref_id],"http_route_candidate","static_route_declaration",route.line,
                         parametric=any(t!="literal" for t,_ in route.pattern),mount_known=route.mounting_known,
-                        ambiguous=multi,target="route:"+method+":"+path)
+                        ambiguous=multi,target="route:"+method+":"+path,route=route)
                 if not matches:unsupported_http=True
                 if len(matches)>_MAX_EVENT_CANDIDATES:unknowns.append("单事件的静态路由候选已达预算。")
         elif kind in _DOM:

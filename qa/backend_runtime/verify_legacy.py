@@ -56,6 +56,11 @@ def main():
             trace=req(c,"GET",f"/runs/{rid}/trace")
             assert trace["events"]==baseline["events"],trace
             assert not trace["backend_trace_received_case_ids"] and not trace["backend_trace_enabled_case_ids"]
+            timeline=req(c,"GET",f"/runs/{rid}/runtime-timeline")
+            assert [e["event_id"] for e in timeline["events"]]==[e["event_id"] for e in baseline["events"]]
+            assert not any(e["kind"].startswith("backend_") for e in timeline["events"])
+            assert any(e["kind"]=="assertion_evidence" for e in timeline["relations"])
+            assert timeline["backend_execution"]=="unknown" and timeline["causality_confirmed"] is False
             report=req(c,"GET",f"/runs/{rid}/report.json");assert report["report_functional_status"]=="PASS"
             assert not any(x["kind"]=="backend_span" for x in report["diagnostics"]["runtime_trace"]["events"])
             # The historical actual HTTP evidence is eligible for newly,
@@ -67,7 +72,7 @@ def main():
             cov=coverage_api(c,p,rr)
             assert cov["counts"]["OBSERVED_HTTP_SUCCESS"]==1 and cov["counts"]["NOT_TESTED"]==1,cov
         assert hashes(original)==snapshot
-        print("Legacy real HTTP run PASS unchanged; identical prior events; no invented backend spans; approved historical API coverage observed 1/unmeasured 1; original evidence identical.",root)
+        print("Legacy real HTTP run PASS unchanged; identical prior events and timeline identities, no invented backend spans; approved historical API coverage observed 1/unmeasured 1; original evidence identical.",root)
     finally:
         if cleanup:cleanup.cleanup()
 

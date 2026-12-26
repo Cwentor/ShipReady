@@ -215,6 +215,16 @@ def exercise(base,host):
             expect(trace_ui.get_by_text("服务自报（service_reported），不证明源码实际执行或独立数据库事务。")).to_be_visible()
             expect(trace_ui.get_by_text(child["parent_id"],exact=False).first).to_be_visible()
             expect(trace_ui.get_by_role("heading",name="同一真实请求的已记录事件")).to_be_visible()
+            chain=trace_ui.get_by_role("region",name="跨层证据链")
+            with page.expect_response(lambda r:r.url.endswith("/runtime-timeline")) as reply:
+                chain.get_by_role("button",name="查看证据链",exact=True).click()
+            timeline=reply.value.json()
+            assert reply.value.status==200 and timeline["run_id"]==rid and not timeline["causality_confirmed"],timeline
+            assert any(r["kind"]=="service_reported_span" and r["basis"]=="service_reported" for r in timeline["relations"])
+            assert all("name" not in e and "path" not in e for e in timeline["events"])
+            expect(chain.get_by_text("实际 HTTP 响应中的服务自报片段",exact=True).first).to_be_visible()
+            chain.get_by_role("button",name=re.compile(r"^#\d+ 服务自报")).first.click()
+            expect(trace_ui.get_by_role("heading",name="服务自报片段详情")).to_be_visible()
             page.set_viewport_size({"width":390,"height":844})
             assert page.evaluate("document.documentElement.scrollWidth === innerWidth"),"backend trace mobile overflow"
             screenshot(page,"backend-trace-real")
@@ -306,7 +316,7 @@ def main():
                     process.terminate()
                     try:process.wait(timeout=8)
                     except subprocess.TimeoutExpired:process.kill();process.wait()
-    print("Backend coverage UI smoke passed: approved manual+OpenAPI inventory, actual HTTP success/error evidence, service SDK spans/parent/request association, missing/invalid/truncated, dual opt-in, project isolation, narrow screen, no JS errors, zero model calls.")
+    print("Backend coverage UI smoke passed: approved manual+OpenAPI inventory, actual HTTP success/error evidence, verified cross-layer timeline, service SDK spans/parent/request association, missing/invalid/truncated, dual opt-in, project isolation, narrow screen, no JS errors, zero model calls.")
 
 
 if __name__=="__main__":

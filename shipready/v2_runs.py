@@ -10,10 +10,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Body, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
-from .v2_cases import get_case
+from .v2_cases import get_case, is_generated_case
 from .v2_common import connect, data_dir, error, new_id, request_scope, utc_now
 from .runtime_trace import SOURCE as TRACE_SOURCE, KINDS as TRACE_KINDS, validate_document as _validate_trace_document
 
@@ -233,10 +233,31 @@ def _uncompleted(record: dict, status: str, reason: str) -> None:
             record["cases"].append({**plan, "id":plan["case_id"], "status":status, "expected":"已批准的验收标准",
                                     "actual":reason, "evidence":[], "evidence_ids":[]})
 
+def _recheck_generated_cases(revision: dict, cases: list[dict]) -> None:
+    for pinned in cases:
+        if not is_generated_case(pinned):
+            continue
+        current = get_case(pinned["case_id"], pinned["case_version"])
+        if current["review_state"] != "approved" or current["rule_digest"] != pinned["rule_digest"]:
+            error(409, "SCENARIO_REVIEW_STALE", "生成用例在排队期间被停用或改变。")
+        from .v2_scenarios import validate_scenario_run
+        validate_scenario_run(revision, current)
+
+
 async def _execute(run_id: str, revision: dict, cases: list[dict], capacity) -> None:
     try:
         from .v2_execution import execute_cases
         async with capacity:
+            if any(is_generated_case(case) for case in cases):
+                try:
+                    await asyncio.to_thread(_recheck_generated_cases, revision, cases)
+                except HTTPException:
+                    def withdrawn(record):
+                        message = "生成用例的批准或固定独立预期在排队期间失效；未执行本轮。"
+                        _uncompleted(record, "BLOCKED", message)
+                        _finish(record, "BLOCKED", message)
+                    _mutate(run_id, withdrawn)
+                    return
             def begin(record):
                 _set_status(record, "RUNNING")
                 _event(record, "run.started", "开始确定性验收，未调用模型。")
@@ -312,7 +333,8 @@ def _case_version_map(raw: Any) -> dict:
         error(422, "INVALID_CASE_VERSION", "用例版本需指定正整数。")
     return raw
 
-async def create_run(project_id: str, revision: str, case_ids: list[str], case_versions=None, capacity=None) -> dict:
+async def create_run(project_id: str, revision: str, case_ids: list[str], case_versions=None, capacity=None,
+                     *, confirm_scenario_isolated_target: bool = False) -> dict:
     from .v2_projects import get_revision
     if not _identifier(project_id) or not isinstance(revision, str) or not revision or len(revision)>128:
         error(422, "INVALID_RUN", "需要明确项目与不可变版本。")
@@ -325,6 +347,9 @@ async def create_run(project_id: str, revision: str, case_ids: list[str], case_v
         error(422, "INVALID_CASE_VERSION", "版本映射包含未选择用例。")
     project = get_revision(project_id, revision)
     cases = [get_case(cid, versions.get(cid)) for cid in case_ids]
+    if type(confirm_scenario_isolated_target) is not bool:
+        error(422, "INVALID_SCENARIO_ISOLATION", "隔离确认必须为明确的布尔值。", "confirm_scenario_isolated_target")
+    needs_isolation = project.get("mode") in {"service", "combined"} and any(is_generated_case(c) for c in cases)
     from .v2_knowledge import validate_requirement_refs
     for c in cases:
         if c["project_id"] != project_id:
@@ -332,6 +357,12 @@ async def create_run(project_id: str, revision: str, case_ids: list[str], case_v
         if c["review_state"] != "approved":
             error(409, "CASE_NOT_APPROVED", "仅已人工批准的用例版本可执行。")
         validate_requirement_refs(project_id,c.get("requirement_refs",[]))
+        if is_generated_case(c):
+            from .v2_scenarios import validate_scenario_run
+            validate_scenario_run(project, c)
+    if needs_isolation and confirm_scenario_isolated_target is not True:
+        error(409, "SCENARIO_ISOLATED_TARGET_REQUIRED",
+              "本轮须重新确认运行目标是已授权、仅含合成数据的隔离实例。", "confirm_scenario_isolated_target")
     run_id = new_id("run")
     record = {"run_id": run_id, "id": run_id, "project_id": project_id, "revision": revision,
               "functional_status": "QUEUED", "status": "QUEUED", "created_at": utc_now(), "finished_at":None,
@@ -340,6 +371,8 @@ async def create_run(project_id: str, revision: str, case_ids: list[str], case_v
               "source_binding":project.get("source_binding","unverified"), "mode":project.get("mode"),
               "backend_trace_service_authorized":bool((project.get("service") or {}).get("authorized") is True and
                                                       (project.get("service") or {}).get("backend_trace_authorized") is True)}
+    if needs_isolation:
+        record["scenario_isolated_target_operator_confirmed"] = True
     _event(record, "run.queued", "固定项目版本、已批准用例及规则摘要，等待浏览器执行。")
     directory = data_dir()
     with _db() as conn, conn:
@@ -363,10 +396,11 @@ async def create_run(project_id: str, revision: str, case_ids: list[str], case_v
 
 @router.post("/runs", status_code=202)
 async def run_create(request: Request, payload: dict = Body(...)) -> dict:
-    if set(payload) - {"project_id", "revision", "case_ids", "case_versions"}:
+    if set(payload) - {"project_id", "revision", "case_ids", "case_versions", "confirm_scenario_isolated_target"}:
         error(422, "INVALID_RUN", "运行请求包含未知字段。")
     return await create_run(payload.get("project_id"), payload.get("revision"), payload.get("case_ids"),
-                            payload.get("case_versions"), getattr(request.app.state,"capacity",None))
+                            payload.get("case_versions"), getattr(request.app.state,"capacity",None),
+                            confirm_scenario_isolated_target=payload.get("confirm_scenario_isolated_target", False))
 
 @router.get("/runs")
 def run_list(project_id: str | None = None, limit: int = 100, offset: int = 0) -> list[dict]:

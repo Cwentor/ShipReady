@@ -147,6 +147,7 @@ export interface AnalysisPreview { model_input?: unknown; status: string; author
 export interface Advice {
   job_id: string; project_id: string; revision: string; task: AnalysisTask; run_id?: string; case_id?: string
   status: string; phase: string; model: string; created_at?: string; calls: number|null; cached: boolean; provider?:string; worker_submission_received?:boolean; model_verified?:boolean; platform_model_calls?:number; duration_ms?: number | null
+  trace_evidence_ids?: string[]
   facts: { text?: string; evidence_ids: string[] }[]
   hypotheses: { cause: string; evidence_ids: string[]; source_ref_ids: string[]; verify?: string }[]
   suggestions: { source_ref_id: string; evidence_ids: string[]; change: string; before?: string | null; after?: string | null; side_effects: string[]; retest_case_ids: string[] }[]

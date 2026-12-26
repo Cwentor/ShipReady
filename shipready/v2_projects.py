@@ -23,6 +23,7 @@ import zipfile
 from contextlib import closing
 from html.parser import HTMLParser
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import quote, unquote, urlsplit
 
@@ -49,6 +50,7 @@ _SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__",
     ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
     ".idea", ".vscode", ".ssh", ".aws", ".pytest", ".next", ".nuxt", ".credentials",
+    "__macosx",
 }
 _SKIP_NAMES = {
     ".npmrc", ".netrc", ".pypirc", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
@@ -141,7 +143,7 @@ def _ignore_reason(path: str) -> str | None:
         or any(Path(part).suffix in _SECRET_SUFFIXES for part in parts)
     ):
         return "SENSITIVE_FILE"
-    if filename.endswith((".pyc", ".pyo")) or filename == ".ds_store":
+    if filename.endswith((".pyc", ".pyo")) or filename == ".ds_store" or filename.startswith("._"):
         return "GENERATED_CACHE"
     return None
 
@@ -336,6 +338,8 @@ def _recognize(root: Path, manifest: list[dict[str, Any]], payload: ImportInput)
                         stack.add("react")
                     if "vite" in deps:
                         stack.add("vite")
+                    if "express" in deps:
+                        stack.add("express")
                 except (TypeError, ValueError):
                     pass
         if leaf in {"requirements.txt", "pyproject.toml"} or leaf.startswith("requirements-"):
@@ -369,6 +373,14 @@ def _recognize(root: Path, manifest: list[dict[str, Any]], payload: ImportInput)
     else:
         entry = None
     asset_root = _asset_root(entry) if entry else ""
+    # A typical ZIP export adds a single enclosing directory that is not the
+    # site's public root. Match the directory picker behavior when that
+    # wrapper contains its own top-level index. Keep original paths and hashes
+    # as imported, and never change metadata of historical revisions.
+    if entry and not asset_root and posixpath.basename(entry).lower() == "index.html":
+        wrapper = posixpath.dirname(entry)
+        if wrapper and "/" not in wrapper and all(path.startswith(wrapper + "/") for path in names):
+            asset_root = wrapper
     entry_url = None
     static_ready = False
     if entry and entry in htmls:
@@ -405,12 +417,15 @@ def _recognize(root: Path, manifest: list[dict[str, Any]], payload: ImportInput)
                         missing.append("Entry references missing local resources")
                     if tag == "script" and candidate.lower().endswith((".ts", ".tsx", ".jsx", ".vue")):
                         missing.append("Entry needs a prebuilt JavaScript artifact")
-                if ("vue" in stack or "react" in stack) and not asset_root and (
-                    entry.startswith("public/") or any("/src/" in "/" + path for path in names)
+                    if (tag == "script" and "vite" in stack and stack & {"vue", "react"}
+                            and not builds and "/src/" in "/" + candidate):
+                        missing.append("Vite framework source needs its built output or an authorized running service")
+                if ("vue" in stack or "react" in stack) and not _asset_root(entry) and (
+                    "/public/" in "/" + entry or any("/src/" in "/" + path for path in names)
                 ) and not builds:
                     # Framework source trees often contain index templates. Import
                     # them but require an existing artifact for offline testing.
-                    if not parser.urls or entry.startswith("public/"):
+                    if not parser.urls or "/public/" in "/" + entry:
                         missing.append("Framework source has no identified prebuilt HTML artifact")
             except (ValueError, UnicodeError):
                 missing.append("Entry resource references could not be parsed")
@@ -810,6 +825,28 @@ def read_snapshot_file(project_id: str, revision: str, path: str) -> bytes:
     if item is None:
         error(404, "FILE_NOT_FOUND", "File is not in the selected snapshot")
     return _verified_bytes(_root(metadata), item)
+
+
+def snapshot_file_reader(metadata: dict[str, Any]) -> Callable[[str], bytes]:
+    """Bind multiple bounded reads to one selected revision's verified manifest.
+
+    The caller supplies an internal get_revision() result, not request JSON.
+    Every actual file read still checks its registered size, hash and path;
+    no unlisted files are traversed. Unread files are not certified by this API.
+    """
+    files = metadata["files"]
+    if _content_digest(files) != metadata["content_digest"]:
+        error(409, "INVALID_SNAPSHOT", "Snapshot manifest is inconsistent")
+    root = _root(metadata)
+    index = {item["path"]: item for item in files}
+
+    def read(path: str) -> bytes:
+        item = index.get(_normalize_path(path))
+        if item is None:
+            error(404, "FILE_NOT_FOUND", "File is not in the selected snapshot")
+        return _verified_bytes(root, item)
+
+    return read
 
 
 def mime_type(path: str) -> str:

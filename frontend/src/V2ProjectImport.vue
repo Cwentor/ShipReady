@@ -27,12 +27,12 @@ const kept = computed(() => files.value.filter(f => !f.skip))
 const total = computed(() => kept.value.reduce((n, f) => n + f.file.size, 0))
 const ready = computed(() => !!name.value.trim() && consent.value && (!needsService.value || url.value.trim() && authorize.value && methods.value.length)
  && (!needsSource.value || (uploadKind.value === 'zip' ? !!archive.value : kept.value.length > 0)))
-const excludedDirs = new Set('.git .hg .svn node_modules .venv venv __pycache__ .cache .pytest_cache .mypy_cache .ruff_cache .tox .idea .vscode .ssh .aws .pytest .next .nuxt .credentials'.split(' '))
+const excludedDirs = new Set('.git .hg .svn node_modules .venv venv __pycache__ .cache .pytest_cache .mypy_cache .ruff_cache .tox .idea .vscode .ssh .aws .pytest .next .nuxt .credentials __macosx'.split(' '))
 const excludedNames = new Set('.npmrc .netrc .pypirc id_rsa id_dsa id_ecdsa id_ed25519 credentials.json secrets.json secrets.yaml secrets.yml service-account.json service_account.json desktop.ini thumbs.db'.split(' '))
 const exclude = (path:string) => {
  const parts=path.toLowerCase().split('/')
  const filename=parts[parts.length-1]
- return parts.some(s=>excludedDirs.has(s)||excludedNames.has(s)||s.startsWith('.env')||s.startsWith('.secrets')||/\.(pem|key|p12|pfx|keystore|jks|kdbx)$/.test(s)) || /\.(pyc|pyo)$/.test(filename) || filename==='.ds_store'
+ return parts.some(s=>excludedDirs.has(s)||excludedNames.has(s)||s.startsWith('.env')||s.startsWith('.secrets')||/\.(pem|key|p12|pfx|keystore|jks|kdbx)$/.test(s)) || /\.(pyc|pyo)$/.test(filename) || filename==='.ds_store' || filename.startsWith('._')
 }
 function chooseFiles(event: Event) {
  error.value = ''
@@ -122,6 +122,12 @@ defineExpose({ open })
     <p class="v2-muted">上传的是不可变快照。不自动安装、构建、启动或持续同步原工程；旧版本保留。</p>
     <label>项目名称<input v-model="name" required maxlength="100" :disabled="busy" /></label>
     <label>项目模式<select v-model="mode" :disabled="busy"><option v-for="(label,key) in modes" :key="key" :value="key">{{ label }}</option></select></label>
+    <div class="v2-subpanel" aria-label="当前模式接入建议">
+     <p v-if="mode==='static'" class="v2-muted">适合可直接打开的 HTML/CSS/JS 或已构建的 Vue/React 产物。只有框架源码时可先导入画像，再提供构建产物或登记服务。</p>
+     <p v-else-if="mode==='source'" class="v2-muted">只检查当前快照中的技术栈、路由和功能候选；不会运行软件。适合尚未启动的陌生项目。</p>
+     <p v-else-if="mode==='combined'" class="v2-muted">同时上传源码快照和登记你独立启动的授权回环服务。源码存在不代表已证明它与运行实例一致。</p>
+     <p v-else class="v2-muted">只登记已启动的授权回环服务。可配置用例，无法静态识别未提供的源码。</p>
+    </div>
     <template v-if="needsSource">
      <div class="v2-choice" aria-label="选择导入方式">
       <button type="button" class="button button-quiet" :aria-pressed="uploadKind==='directory'" :disabled="busy" @click="selectKind('directory')">目录</button>

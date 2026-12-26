@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import UTC, datetime
 from hashlib import sha256
 import ipaddress
 import json
@@ -24,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import local_analysis as la
 from .model_gateway import GatewayError, _exhaustive_json
-from .v2_common import connect, data_dir, error, new_id, utc_now
+from .v2_common import data_dir, error, new_id, utc_now
 
 router=APIRouter(prefix="/analysis/agent")
 PROVIDER="sol_agent"
@@ -35,6 +36,15 @@ QUEUE_TTL=900
 LEASE_TTL=900
 _ACTIVE=("queued","claimed")
 _KEY=r"^[A-Za-z0-9_-]{32,128}$"
+_FAILURE_NOTICES={
+    "WORKER_UNAVAILABLE":"操作员报告：经授权的Agent执行不可用；未收到结果，未自动重试。",
+    "WORKER_PERMISSION_DENIED":"操作员报告：Agent执行权限不足；未收到结果，未自动重试。",
+    "WORKER_TIMEOUT":"操作员报告：Agent执行超时；未收到结果，未自动重试。",
+    "WORKER_RESULT_UNAVAILABLE":"操作员报告：未收到完整Agent结果；未自动重试。",
+    "SERVICE_RESTARTED":"服务已重启，原领取能力已作废，工单未自动重试。",
+    "PREVIEW_CHANGED":"工单证据或输入已变更，未领取。",
+    "AGENT_RESPONSE_INVALID":"Agent输出未通过完整结构、引用、原文或证据复验；未保存模型建议。",
+}
 
 
 class Strict(BaseModel):
@@ -85,11 +95,17 @@ class Submit(Strict):
     project_id:str|None=Field(default=None,max_length=120)
 
 
+class Decline(Strict):
+    lease_capability:str=Field(pattern=_KEY)
+    project_id:str=Field(min_length=1,max_length=120)
+    reason_code:Literal["WORKER_UNAVAILABLE","WORKER_PERMISSION_DENIED","WORKER_TIMEOUT","WORKER_RESULT_UNAVAILABLE"]
+
+
 def enabled():
     return os.environ.get("SHIPREADY_SOL_AGENT_ENABLED","").lower() in ("1","true","yes")
 
 
-def _loopback(request:Request):
+def _loopback(request:Request,*,code="AGENT_LOOPBACK_ONLY",detail="Agent工单仅允许可信本机回环操作。"):
     """Reject forwarded, rebinding, and nonlocal web origins; no proxy trust."""
     try:
         peer=ipaddress.ip_address(request.client.host if request.client else "")
@@ -107,7 +123,7 @@ def _loopback(request:Request):
         if request.headers.get("sec-fetch-site") in ("cross-site","same-site"):
             raise ValueError
     except (ValueError,TypeError):
-        error(403,"AGENT_LOOPBACK_ONLY","Agent工单仅允许可信本机回环操作。")
+        error(403,code,detail)
 
 
 def _hash(token):return sha256(token.encode()).hexdigest()
@@ -156,8 +172,10 @@ def revoke_project(db,project_id):
 
 def recover_interrupted():
     with _db() as db:
-        db.execute("""UPDATE v2_agent_analysis_jobs SET status='blocked',finished_at=?,claim_hash=NULL,
-          lease_hash=NULL,request_json=NULL WHERE status IN ('queued','claimed')""",(utc_now(),))
+        db.execute("BEGIN IMMEDIATE")
+        jobs=db.execute("SELECT job_id FROM v2_agent_analysis_jobs WHERE status IN ('queued','claimed')").fetchall()
+        for row in jobs:
+            _terminal(db,row["job_id"],"blocked",_FAILURE_NOTICES["SERVICE_RESTARTED"])
 
 
 def _auth(db,project_id):
@@ -169,6 +187,15 @@ def _row(db,job_id):
     row=db.execute("SELECT * FROM v2_agent_analysis_jobs WHERE job_id=?",(job_id,)).fetchone()
     if row is None:error(404,"AGENT_JOB_NOT_FOUND","Agent工单不存在。")
     return row
+
+
+def _elapsed_ms(start,end):
+    if not start or not end:return None
+    try:
+        a,b=datetime.fromisoformat(start),datetime.fromisoformat(end)
+        if a.tzinfo is None or b.tzinfo is None:return None
+        return max(0,round((b-a).total_seconds()*1000))
+    except (TypeError,ValueError,OverflowError):return None
 
 
 def _public(row):
@@ -184,6 +211,19 @@ def _public(row):
     data["agent_execution_confirmed"]=False
     data["platform_model_calls"]=0
     data["calls"]=None
+    # Elapsed wall time describes job handling, never external inference.
+    data["queue_ms"]=_elapsed_ms(data["created_at"],data["claimed_at"])
+    data["lifecycle_ms"]=_elapsed_ms(data["created_at"],data["finished_at"])
+    data["active_age_ms"]=(_elapsed_ms(data["created_at"],datetime.now(UTC).isoformat())
+                           if data["status"] in _ACTIVE else None)
+    if data["status"]=="claimed" and data["submitted_at"]:
+        data["phase"]="validating"
+    if data["status"]=="blocked":
+        reason=next((code for code,message in _FAILURE_NOTICES.items() if message in limits),"WORK_ORDER_BLOCKED")
+    else:
+        reason={"expired":"WORK_ORDER_EXPIRED","cancelled":"WORK_ORDER_CANCELLED"}.get(data["status"])
+    data["failure_reason_code"]=reason
+    data["operator_failure_declared"]=bool(reason and reason.startswith("WORKER_"))
     for key in ("facts","hypotheses","suggestions","rules","conflicts","drafts","questions","impacts"):
         data[key]=out.get(key,[])
     data["source_ref_ids"]=sorted({r for h in data["hypotheses"] for r in h["source_ref_ids"]}
@@ -387,34 +427,41 @@ def _prepare(req):
             # independently verified functional observation evidence.
             if summary["rows"] and len(summary["evidence"])==1:
                 trace_proof=summary["evidence"]
-                mapped={"TR1":next(iter(trace_proof))}
-                extra="\n运行时摘要仅为客户端事件顺序、不证明因果；可选 trace_evidence_ids=[TR1]，功能断言和源码引用仍用原字段。"
+                evidence_id=next(iter(trace_proof))
+                extra="\n运行时摘要区分客户端事件顺序与服务自报；自报 span 不证明实际后台执行、源码或因果。可选 trace_evidence_ids=[TR1]，功能断言和源码引用仍用原字段。"
                 trial=deepcopy(data)
-                rows=deepcopy(summary["rows"])
-                # Remove lower-ranked source candidates only if necessary;
-                # never remove functional failure observations/evidence or
-                # the last code candidate to fit optional trace metadata.
-                while rows:
-                    w,a=la.compact_payload(req.task,trial)
-                    p=la.response_schema(req.task,a,w)
-                    p["properties"]["trace_evidence_ids"]={"type":"array","items":{"type":"string","enum":["TR1"]},"maxItems":1,"uniqueItems":True}
-                    w["trace_summary"]=[{**r,"evidence_id":"TR1"} for r in rows]
-                    if fits(w,system+extra,p):
-                        pruned=trial!=data
-                        data=trial;wire=w;aliases=a;schema=p;system+=extra
-                        trace_status="included";trace_ids=mapped;trace_summary=w["trace_summary"]
-                        if len(rows)<len(summary["rows"]) or pruned:
-                            limits.append("运行时摘要受预算限制，仅发送部分关系。")
-                        break
+                rows=summary["rows"]
+                service=[r for r in rows if r.get("kind")=="service_reported_span"]
+                client=[r for r in rows if r.get("kind")!="service_reported_span"]
+                subsets=[rows]
+                if service:subsets.extend((client[:1]+service,service,client))
+                subsets.extend([row] for row in client)
+                # Real evidence IDs are kept only in the internal plan. The
+                # shared schema validates TR1 first, then the restored actual
+                # ID against exactly the same hash-verified row(s).
+                original_candidates=len(trial.get("candidates",[]))
+                while trace_status!="included":
+                    for subset in subsets:
+                        if not subset:continue
+                        candidate={**trial,"trace_summary":[{**r,"evidence_id":evidence_id} for r in subset]}
+                        w,a=la.compact_payload(req.task,candidate)
+                        p=la.response_schema(req.task,a,w)
+                        p["properties"]["trace_evidence_ids"]["uniqueItems"]=True
+                        if fits(w,system+extra,p):
+                            data=candidate;wire=w;aliases=a;schema=p;system+=extra
+                            trace_status="included";trace_ids=a["trace"];trace_summary=w["trace_summary"]
+                            if len(subset)<len(rows):
+                                limits.append("运行时摘要受预算限制，仅发送部分关系。")
+                            if original_candidates>len(trial.get("candidates",[])):
+                                limits.append("为保留功能证据及运行摘要，删去较低排序的源码候选；源码归因未证实。")
+                            break
+                    if trace_status=="included":break
+                    # Preserve the established bounded-opt-in Agent behavior:
+                    # only lower-ranked T3 candidates may be trimmed, never
+                    # the final candidate or failure facts/evidence.
                     if req.task=="T3" and len(trial.get("candidates",[]))>1:
                         trial["candidates"].pop()
-                        # Existing aliases are regenerated from this subset.
-                        limits.append("为保留功能证据及运行摘要，删去较低排序的源码候选。")
-                    elif len(rows)>1:
-                        # Retain the failure assertion; otherwise retain the
-                        # only remaining verified relation.
-                        rows=[rows[-1]]
-                    else:rows=[]
+                    else:break
                 if trace_status!="included":
                     trace_status="budget_omitted";trace_proof={}
                     limits.append("运行时摘要预算不足，未发送；原功能证据保留。")
@@ -533,7 +580,7 @@ def claim(job_id:str,body:Claim,request:Request):
     if not enabled() or not api._authorized(row["project_id"]):error(403,"AGENT_NOT_AUTHORIZED","授权已撤销。")
     try:plan=_rebuild(row)
     except (GatewayError,HTTPException,ValueError,KeyError,TypeError):
-        with _db() as db:_terminal(db,job_id,"blocked","工单证据或输入已变更，未领取。")
+        with _db() as db:_terminal(db,job_id,"blocked",_FAILURE_NOTICES["PREVIEW_CHANGED"])
         error(409,"PREVIEW_CHANGED","工单已变化，请重新预览。")
     lease=_new_token()
     with _db() as db:
@@ -552,21 +599,13 @@ def claim(job_id:str,body:Claim,request:Request):
 
 def _validate(plan,output):
     task=plan["request"].task
-    output=dict(output)
-    trace_refs=[]
-    if "trace_evidence_ids" in output:
-        if not plan.get("trace_ids"):
-            raise GatewayError("本工单没有可引用的运行时摘要。")
-        raw=output.pop("trace_evidence_ids")
-        if (not isinstance(raw,list) or len(raw)!=len(set(r for r in raw if isinstance(r,str)))
-                or any(not isinstance(r,str) or r not in plan["trace_ids"] for r in raw)):
-            raise GatewayError("运行时证据引用不存在或重复。")
-        trace_refs=[plan["trace_ids"][r] for r in raw]
     encoded=la.canonical(output)
     if len(encoded.encode())>16000:raise GatewayError("Agent返回超出允许大小。")
     alias=la.validate_output(task,plan["wire"],encoded)
     restored=la.restore_references(alias,plan["aliases"])
     checked=la.validate_output(task,plan["data"],la.canonical(restored))
+    if not set(checked.get("trace_evidence_ids",[]))<=set(plan["trace_ids"].values()):
+        raise GatewayError("运行时证据引用不存在。")
     if task in ("T3","T4"):
         refs={r["ref_id"]:r for r in plan["data"]["candidates" if task=="T3" else "source_refs"]}
         for result in checked["hypotheses" if task=="T3" else "suggestions"]:
@@ -580,7 +619,6 @@ def _validate(plan,output):
                 if detail.get("snippet_hash")!=refs[result["source_ref_id"]].get("snippet_hash") or detail["snippet"].count(result["before"])!=1:
                     raise GatewayError("修改原文在完整固定符号中不能唯一匹配。")
     result=api._postvalidate(task,plan["data"],checked,plan["request"].project_id,plan["policy"])
-    if trace_refs:result["trace_evidence_ids"]=trace_refs
     result["trace_status"]=plan["trace_status"]
     return result
 
@@ -622,7 +660,7 @@ async def submit(job_id:str,request:Request):
         output=_validate(plan,body.output)
         _rebuild(row)
     except (GatewayError,HTTPException,ValueError,KeyError,TypeError,RecursionError):
-        with _db() as db:_terminal(db,job_id,"blocked","Agent输出未通过完整结构、引用、原文或证据复验；未保存模型建议。")
+        with _db() as db:_terminal(db,job_id,"blocked",_FAILURE_NOTICES["AGENT_RESPONSE_INVALID"])
         error(422,"AGENT_RESPONSE_INVALID","Agent结果未通过严格核验，工单已阻止且不会重试。")
     with _db() as db:
         db.execute("BEGIN IMMEDIATE");_expire(db)
@@ -638,6 +676,25 @@ async def submit(job_id:str,request:Request):
                 (utc_now(),la.canonical(output),round((time.monotonic()-started)*1000),job_id))
             result="complete"
     if result!="complete":error(403,"AGENT_NOT_AUTHORIZED","授权已撤销，未保存结果。")
+    return get_agent_analysis(job_id)
+
+
+@router.post("/jobs/{job_id}/decline")
+def decline(job_id:str,body:Decline,request:Request):
+    """Terminal operator-declared failure, not a model submission or a retry."""
+    _loopback(request)
+    with _db() as db:
+        db.execute("BEGIN IMMEDIATE");_expire(db)
+        row=_row(db,job_id)
+        if body.project_id!=row["project_id"]:
+            error(404,"AGENT_JOB_NOT_FOUND","项目工单不存在。")
+        if row["status"]!="claimed" or row["submitted_at"]:
+            error(409,"AGENT_JOB_TERMINAL","工单未领取、已过期或已提交。")
+        if not _match(body.lease_capability,row["lease_hash"]):
+            error(403,"AGENT_CAPABILITY_INVALID","租约能力无效。")
+        if not enabled() or not _auth(db,row["project_id"]):
+            error(403,"AGENT_NOT_AUTHORIZED","授权已撤销。")
+        _terminal(db,job_id,"blocked",_FAILURE_NOTICES[body.reason_code])
     return get_agent_analysis(job_id)
 
 

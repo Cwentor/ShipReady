@@ -135,6 +135,7 @@ class TraceCase:
             if safe_policy_path(entry):self.paths.add(entry)
         self.limitations.add("仅客户端拦截、实际转发及已批准读取可见；未观测到的后台函数、数据库操作或服务器内部事件不构成追踪记录。")
         self.limitations.add("默认保留元数据；未明确批准的路径、查询、响应字段、可见文本与日志原文不保存。")
+        self.limitations.add("浏览器异步通知可能跨步骤；请求所带步骤只表示收到请求事件时的上下文，不能当作实际触发动作或调用栈。")
         self.limitations.add("在浏览器安全策略（例如CSP）阶段已拦截、从未发出的网络请求可能只有控制台事件，不伪造请求记录。")
     def emit(self,kind,*,step_id=_CURRENT,request_id=None,method=None,path=None,status=None,duration_ms=None,summary="",**extra):
         if self.closed:return None

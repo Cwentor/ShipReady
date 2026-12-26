@@ -182,6 +182,12 @@ def exercise(base):
             assert page.request.get(jobs_url,params={"project_id":project_id}).json()[0]["status"]=="cancelled"
             page.get_by_role("button",name="返回本地 / CLI 分析").click()
             expect(page.get_by_role("heading",name="本地 AI 分析")).to_be_visible()
+            expect(trace_opt).not_to_be_checked()
+            trace_opt.check()
+            with page.expect_response(lambda r:r.url.endswith("/analysis/preview") and r.request.method=="POST") as reply:
+                page.get_by_role("button",name="预览将发送的输入").click()
+            assert reply.value.status==200 and reply.value.request.post_data_json["include_runtime_trace"] is True
+            expect(page.get_by_role("heading",name="运行时摘要的实际预览状态")).to_be_visible()
             assert not errors,errors
         except BaseException:
             screenshot(page,"runtime-ui-failure")

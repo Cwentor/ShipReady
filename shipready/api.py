@@ -44,7 +44,8 @@ LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 FIXTURES = ("good", "faulty")
 # Each v2 domain owns its router and database tables. Legacy routes and storage
 # remain untouched. These imports are resolved at application construction.
-V2_MODULES = ("v2_projects", "v2_cases", "v2_runs", "v2_source", "v2_analysis", "v2_knowledge", "v2_api_coverage", "v2_reports")
+V2_MODULES = ("v2_projects", "v2_cases", "v2_runs", "v2_source", "v2_analysis", "v2_knowledge", "v2_api_coverage", "v2_reports", "v2_environment",
+              "v2_project_profile", "v2_scenarios", "v2_runtime_events", "v2_model_status")
 V2_PREREQUISITES = {
     "v2_cases": ("v2_projects",),
     "v2_runs": ("v2_projects", "v2_cases", "v2_execution"),
@@ -53,6 +54,11 @@ V2_PREREQUISITES = {
     "v2_knowledge": ("v2_projects", "v2_cases", "v2_runs"),
     "v2_api_coverage": ("v2_projects", "v2_runs"),
     "v2_reports": ("v2_runs",),
+    "v2_environment": ("environment_check",),
+    "v2_project_profile": ("v2_projects", "project_profile"),
+    "v2_scenarios": ("v2_projects", "v2_cases", "v2_project_profile", "v2_knowledge", "v2_api_coverage", "v2_runs", "scenario_generation"),
+    "v2_runtime_events": ("v2_runs", "runtime_events"),
+    "v2_model_status": (),
 }
 MAX_ACTIVE = 8
 MAX_EVENTS = 300

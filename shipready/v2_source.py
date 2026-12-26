@@ -4,19 +4,135 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
+from dataclasses import replace
 
 from fastapi import APIRouter, HTTPException
 from . import v2_projects, v2_cases, v2_runs
 from .v2_common import error
 from .source_index import build_source_index, digest, source_ref
 from .runtime_links import build_trace_links
-from .impact import actual_changes, rank_candidates, build_impact
+from .impact import actual_changes, rank_candidates, build_impact, observation_targets
+from .source_graph import build_dependency_graph, graph_payload, route_target
 
 router = APIRouter()
 
 
 def _case_id(case):
     return case.get("case_id") or case.get("id")
+
+
+def _checked_evidence(run_id: str, eid: str, item: dict):
+    """Re-hash the exact bytes that the attribution reader consumes."""
+    path = v2_runs.verified_evidence_path(run_id, eid)
+    size = item.get("bytes")
+    if type(size) is not int or not 0 < size <= 8 * 1024 * 1024:
+        raise ValueError("evidence size not verified")
+    with path.open("rb") as stream:
+        raw = stream.read(size + 1)
+    if len(raw) != size or hashlib.sha256(raw).hexdigest() != item.get("sha256"):
+        raise ValueError("evidence no longer matches recorded digest")
+    return raw
+
+
+def _same_json(a, b) -> bool:
+    # Python equality otherwise treats bool/int as equivalent, including
+    # nested values. Redacted notes do not carry raw response bodies.
+    return json.dumps(a, sort_keys=True, ensure_ascii=False, allow_nan=False) == json.dumps(
+        b, sort_keys=True, ensure_ascii=False, allow_nan=False)
+
+
+def _verified_failures(run, cases, service_prefix):
+    """Return verified observation identities, not a cross-case bag of IDs.
+
+    Run verdicts are not recomputed here. Source localization requires the
+    persisted observation envelope, its exact evidence set, and the original
+    approved case version/digest from the run plan.
+    """
+    pinned, evidence, observations = defaultdict(list), defaultdict(list), defaultdict(list)
+    for row in run.get("planned_cases", []):
+        if isinstance(row, dict) and isinstance(row.get("case_id"), str):
+            pinned[row["case_id"]].append(row)
+    for row in run.get("evidence", []):
+        if isinstance(row, dict) and isinstance(row.get("evidence_id"), str):
+            evidence[row["evidence_id"]].append(row)
+    for row in run.get("observations", []):
+        if isinstance(row, dict) and isinstance(row.get("case_id"), str) and isinstance(row.get("assertion_id"), str):
+            observations[(row["case_id"], row["assertion_id"])].append(row)
+    by_case = {_case_id(case): case for case in cases}
+    accepted, valid_ids = set(), set()
+    for (cid, aid), rows in observations.items():
+        case = by_case.get(cid)
+        if len(rows) != 1 or len(pinned[cid]) != 1 or not case:
+            continue
+        obs, pin = rows[0], pinned[cid][0]
+        if obs.get("status") != "FAIL":
+            continue
+        if (obs.get("run_id"), obs.get("revision"), obs.get("case_version"), case.get("case_version"),
+                case.get("rule_digest")) != (run["run_id"], run["revision"], pin.get("case_version"),
+                                              pin.get("case_version"), pin.get("rule_digest")):
+            continue
+        if (not isinstance(pin.get("rule_digest"), str) or not pin["rule_digest"] or
+                case.get("project_id") != run["project_id"]):
+            continue
+        step_failure = aid.startswith("step:")
+        pinned_defs = [entry for entry in case.get("steps" if step_failure else "assertions", [])
+                       if isinstance(entry, dict) and entry.get("step_id" if step_failure else "assertion_id") ==
+                       (aid[5:] if step_failure else aid)]
+        if len(pinned_defs) != 1 or obs.get("kind") != ("step" if step_failure else pinned_defs[0].get("kind")):
+            continue
+        definition = pinned_defs[0]
+        bound_step = definition.get("step_id")
+        if bound_step is not None and obs.get("step_id") != bound_step:
+            continue
+        ids = obs.get("evidence_ids")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 4 or not all(isinstance(eid, str) for eid in ids) or len(set(ids)) != len(ids):
+            continue
+        note_count, screenshots, matched = 0, 0, set()
+        api_case = str(obs.get("kind", "")).startswith("api_")
+        try:
+            for eid in ids:
+                if len(evidence[eid]) != 1:
+                    break
+                item = evidence[eid][0]
+                if (item.get("case_id"), item.get("assertion_id")) != (cid, aid):
+                    break
+                raw = _checked_evidence(run["run_id"], eid, item)
+                kind = item.get("kind")
+                if kind == "screenshot" and not api_case:
+                    screenshots += 1
+                    matched.add(eid)
+                    continue
+                if kind != ("api_observation" if api_case else "observation"):
+                    break
+                note = json.loads(raw)
+                if not isinstance(note, dict) or any(not _same_json(note.get(k), obs.get(k)) for k in
+                    ("run_id", "revision", "case_id", "case_version", "assertion_id", "kind", "expected",
+                     "actual", "status", "step_id", "target", "trace_refs")):
+                    break
+                sealed_ids = note.get("evidence_ids")
+                if not isinstance(sealed_ids, list) or not all(isinstance(x, str) for x in sealed_ids) or (
+                        len(sealed_ids) != len(set(sealed_ids)) or set(sealed_ids) != set(ids) - {eid}):
+                    break
+                if api_case:
+                    meta = note.get("observed")
+                    if not isinstance(meta, dict) or type(meta.get("status_code")) is not int or not 100 <= meta["status_code"] <= 599:
+                        break
+                    if "path" in meta or "method" in meta:
+                        actual_target = route_target(meta.get("method"), meta.get("path"))
+                        allowed = observation_targets(obs, case, service_prefix)
+                        if actual_target is None or actual_target not in allowed:
+                            break
+                    # Older notes without method/path still carry a verified
+                    # failure; they cannot prove a live route, only use the
+                    # pinned input as a static source-selection hint.
+                note_count += 1
+                matched.add(eid)
+        except (HTTPException, OSError, ValueError, UnicodeError, TypeError, RecursionError):
+            continue
+        if matched == set(ids) and note_count == 1 and screenshots == (0 if api_case else 1):
+            accepted.add((cid, aid))
+            valid_ids.update(matched)
+    return accepted, valid_ids
 
 
 def _contexts(run_id: str):
@@ -27,6 +143,10 @@ def _contexts(run_id: str):
     manifest = v2_projects.get_revision(pid, revision)
     root = v2_projects.snapshot_root(pid, revision)
     index = build_source_index(root, manifest)
+    if run.get("source_binding") not in {None, index.source_binding}:
+        index = replace(index, source_binding="mismatch")
+    service_prefix = (manifest.get("service") or {}).get("path_prefix", "/")
+    graph = build_dependency_graph(index)
     cases = []
     case_unknowns = []
     known: set[str] = set()
@@ -55,17 +175,7 @@ def _contexts(run_id: str):
             case_unknowns.append("项目中还有本轮未固定版本的用例；如需全量回归，请人工选择并核验批准版本。")
     except HTTPException:
         case_unknowns.append("其他项目用例不可读取，需人工复核回归范围。")
-    valid_evidence = set()
-    for observation in run.get("observations", []):
-        if observation.get("status") != "FAIL":
-            continue
-        for eid in observation.get("evidence_ids", []):
-            if isinstance(eid, str):
-                try:
-                    v2_runs.verified_evidence_path(run_id, eid)
-                    valid_evidence.add(eid)
-                except (HTTPException, OSError, ValueError):
-                    continue
+    failure_keys, valid_evidence = _verified_failures(run, cases, service_prefix)
     parent = manifest.get("parent_revision")
     old_index = difference = None
     unknowns = list(case_unknowns)
@@ -79,33 +189,46 @@ def _contexts(run_id: str):
             unknowns.append("父版本不可用，无法核实实际符号差异。")
     changes, change_unknowns = actual_changes(index, old_index, difference)
     unknowns.extend(change_unknowns)
-    candidates = rank_candidates(index, run, cases, changes, valid_evidence)
-    limitations = list(index.limitations)
+    candidates = rank_candidates(index, run, cases, changes, valid_evidence,
+                                 verified_observations=failure_keys, service_prefix=service_prefix, graph=graph)
+    if index.source_binding == "mismatch":
+        candidates = []
+    limitations = list(index.limitations) + list(graph.unknowns)
+    by_case = {_case_id(case): case for case in cases}
+    for obs in run.get("observations", []):
+        if not isinstance(obs, dict) or (obs.get("case_id"), obs.get("assertion_id")) not in failure_keys:
+            continue
+        if any(len(graph.matching(target)) > 1 for target in
+               observation_targets(obs, by_case.get(obs["case_id"]), service_prefix)):
+            limitations.append("失败接口匹配多个静态路由；保留有界候选，不推断分发顺序或唯一根因。")
+            break
     if index.source_binding != "verified":
         limitations.append("源码与运行版本未核实一致；仅提供静态候选，不做确定归因。")
     if not valid_evidence:
         limitations.append("没有完整可核验的失败断言证据，无法排序源码候选。")
     limitations.append("静态分析仅建议排查位置，不能证明某一行就是缺陷根因。")
-    return run, index, cases, changes, candidates, unknowns, limitations, bool(parent)
+    return run, index, cases, changes, candidates, unknowns, limitations, bool(parent), service_prefix, graph
 
 
 def analyze_run(run_id: str) -> dict:
-    run, index, _cases, _changes, candidates, _unknowns, limitations, _parent = _contexts(run_id)
+    run, index, _cases, _changes, candidates, _unknowns, limitations, _parent, _prefix, graph = _contexts(run_id)
     return {"run_id": run_id, "project_id": index.project_id, "revision": index.revision,
             "source_binding": index.source_binding, "source_refs": candidates, "candidates": candidates,
             "limitations": list(dict.fromkeys(limitations)), "candidate_only": True,
-            "indexed_symbols": len(index.symbols), "coverage_complete": index.coverage_complete}
+            "indexed_symbols": len(index.symbols), "coverage_complete": index.coverage_complete,
+            "static_route_candidates": len(graph.routes), "static_http_links": len(graph.http_edges)}
 
 
-def _impact(run, index, cases, changes, candidates, unknowns, parent):
+def _impact(run, index, cases, changes, candidates, unknowns, parent, prefix, graph):
     seeds = changes if parent else [index.symbols[c["ref_id"]] for c in candidates if c["ref_id"] in index.symbols][:3]
     return build_impact(index, run, cases, seeds, unknowns,
-                        kind="actual_revision_diff" if parent else "predicted_candidate", candidates=candidates)
+                        kind="actual_revision_diff" if parent else "predicted_candidate", candidates=candidates,
+                        service_prefix=prefix, graph=graph)
 
 
 def get_impact(run_id: str) -> dict:
-    run, index, cases, changes, candidates, unknowns, _, parent = _contexts(run_id)
-    return _impact(run, index, cases, changes, candidates, unknowns, parent)
+    run, index, cases, changes, candidates, unknowns, _, parent, prefix, graph = _contexts(run_id)
+    return _impact(run, index, cases, changes, candidates, unknowns, parent, prefix, graph)
 
 
 
@@ -134,11 +257,7 @@ def _trace_links_for_context(run, index, cases):
         if len(matches)!=1:return None,None
         item=matches[0]
         try:
-            p=v2_runs.verified_evidence_path(run_id,eid)
-            raw=p.read_bytes()
-            if len(raw)!=item.get("bytes") or hashlib.sha256(raw).hexdigest()!=item.get("sha256"):
-                return None,None
-            return item,raw
+            return item,_checked_evidence(run_id,eid,item)
         except (HTTPException,OSError,ValueError,TypeError):
             return None,None
     kept=[];trace_ids=set();good_cases=set();backend_cases=set();valid=set()
@@ -190,15 +309,18 @@ def _trace_links_for_context(run, index, cases):
     # Re-read the immutable registered service authorization as an independent
     # guard for this optional view; a self-reported label can never authorize it.
     backend_authorized=False
+    service_prefix="/"
     try:
         frozen=v2_projects.get_revision(run["project_id"],run["revision"])
         service=frozen.get("service") or {}
+        service_prefix=service.get("path_prefix","/")
         backend_authorized=(frozen.get("mode")==run.get("mode") and run.get("mode") in {"service","combined"}
             and run.get("backend_trace_service_authorized") is True and service.get("authorized") is True
             and service.get("backend_trace_authorized") is True)
     except (HTTPException,OSError,ValueError,TypeError):
         pass
-    return build_trace_links(index,run,cases,safe,verified_evidence_ids=valid,backend_trace_authorized=backend_authorized)
+    return build_trace_links(index,run,cases,safe,verified_evidence_ids=valid,backend_trace_authorized=backend_authorized,
+                             service_prefix=service_prefix)
 
 
 def get_trace_links(run_id: str) -> dict:
@@ -212,8 +334,8 @@ def trace_links_endpoint(run_id: str):
 
 
 def get_source_detail(run_id: str, ref_id: str) -> dict:
-    run, index, cases, changes, candidates, unknowns, _, parent = _contexts(run_id)
-    impact = _impact(run, index, cases, changes, candidates, unknowns, parent)
+    run, index, cases, changes, candidates, unknowns, _, parent, prefix, graph = _contexts(run_id)
+    impact = _impact(run, index, cases, changes, candidates, unknowns, parent, prefix, graph)
     allowed = {row["ref_id"]: row for row in impact["changed_refs"] + impact["related_refs"] + candidates}
     if ref_id not in allowed and ref_id in index.symbols:
         # A new runtime-anchored static candidate can be inspected, but only
@@ -250,3 +372,32 @@ def source_detail_endpoint(run_id: str, ref_id: str):
 @router.get("/runs/{run_id}/impact")
 def impact_endpoint(run_id: str):
     return get_impact(run_id)
+
+
+@router.get("/projects/{project_id}/revisions/{revision}/source-graph")
+def source_graph_endpoint(project_id: str, revision: str):
+    """Static catalogue is available even when execution is not authorized."""
+    manifest = v2_projects.get_revision(project_id, revision)
+    index = build_source_index(v2_projects.snapshot_root(project_id, revision), manifest)
+    payload = graph_payload(index, build_dependency_graph(index))
+    parent = manifest.get("parent_revision")
+    payload["revision_diff"] = None
+    if parent:
+        try:
+            previous = v2_projects.get_revision(project_id, parent)
+            prior = build_source_index(v2_projects.snapshot_root(project_id, parent), previous)
+            diff = v2_projects.diff_revisions(project_id, parent, revision)
+            refs, unknowns = actual_changes(index, prior, diff)
+            payload["revision_diff"] = {
+                "from_revision": parent, "to_revision": revision, "basis": "pinned_snapshot_sha256_comparison",
+                "added": diff["added"][:200], "changed": diff["changed"][:200], "deleted": diff["deleted"][:200],
+                "truncated": any(len(diff[k]) > 200 for k in ("added", "changed", "deleted")) or len(refs) > 120,
+                "changed_refs": [source_ref(index, ref, reason="固定父子快照比较，不依赖用户提供的 diff 文本。",
+                                             kind="change") for ref in refs[:120]],
+                "unknowns": list(dict.fromkeys([*prior.limitations, *index.limitations, *unknowns]))[:50],
+                "git_commit_verified": False,
+            }
+        except (HTTPException, OSError, ValueError):
+            payload["unknowns"].append("父版本不可用，未推断源码变更。")
+            payload["status"] = "PARTIAL" if payload["nodes"] else "UNKNOWN"
+    return payload

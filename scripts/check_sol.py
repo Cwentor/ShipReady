@@ -1,9 +1,8 @@
-"""Run a synthetic live check without opening a project or writing an analysis job."""
+"""Check explicit Codex status or run synthetic live advisory, never project data."""
+import argparse
 import asyncio
+import json
 from shipready import sol
-
-
-import sys
 
 
 def examples():
@@ -45,5 +44,25 @@ async def check(full=False):
     return not failed
 
 
+async def check_status():
+    try:
+        settings=sol.SolSettings.configured()
+        status=await sol.parser_status(settings)
+        outcome={**status,"login_state":"NOT_CHECKED"}
+        if status["cli_flags_accepted"]:
+            outcome.update(await sol.login_status(settings))
+    except sol.SolError as exc:
+        outcome={"login_state":"UNKNOWN","cli_flags_accepted":None,"reason_code":exc.code,"model_called":False,"model_reachable":None}
+    except OSError:
+        outcome={"login_state":"UNKNOWN","cli_flags_accepted":None,"reason_code":"CODEX_START_FAILED","model_called":False,"model_reachable":None}
+    print(json.dumps(outcome,ensure_ascii=False))
+    return outcome["login_state"]=="CHATGPT_SIGNED_IN"
+
+
 if __name__ == "__main__":
-    raise SystemExit(0 if asyncio.run(check("--all" in sys.argv)) else 1)
+    parser=argparse.ArgumentParser(description=__doc__)
+    options=parser.add_mutually_exclusive_group()
+    options.add_argument("--status",action="store_true",help="check guarded CLI arguments and existing login status; no model call")
+    options.add_argument("--all",action="store_true",help="explicit live synthetic checks for T1–T5")
+    args=parser.parse_args()
+    raise SystemExit(0 if asyncio.run(check_status() if args.status else check(args.all)) else 1)

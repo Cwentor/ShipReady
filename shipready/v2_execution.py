@@ -218,6 +218,28 @@ async def _text_value(locator: Any) -> str:
         raise Issue("目标文本超出采集预算。", "UNVERIFIED")
     return value.strip()
 
+async def _guard_native_form_submit(locator: Any, timeout: int) -> None:
+    """Do not call a native associated submit button in the restricted page.
+
+    Our CSP denies native forms; even an application's submit listener can
+    fail to run under that restriction. A click on such a control is not a
+    valid business observation. Conservatively distinguish explicit
+    type=button JS controls (allowed) from native submission (blocked).
+    Do not dispatch a synthetic submit event or weaken the sandbox.
+    """
+    try:
+        native_submit = await locator.evaluate("""(el) => {
+            const label = el.closest('label');
+            const control = el.closest('button,input') || (label && label.control);
+            if (!control || control.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !control.form) return false;
+            return (control.tagName === 'BUTTON' && control.type === 'submit') ||
+                   (control.tagName === 'INPUT' && ['submit', 'image'].includes(control.type));
+        }""", timeout=timeout)
+    except Exception:
+        raise Issue("无法确认点击目标是否需要受限的原生表单提交。", "UNVERIFIED") from None
+    if native_submit is True:
+        raise Issue("安全沙箱禁止原生表单提交；无法验证该操作的业务结果，请使用授权隔离服务的接口用例或可独立验证的非提交控件。", "BLOCKED")
+
 async def _step(page: Any, step: dict, revision: dict, state: dict) -> Any:
     action, target, value = step["action"], step.get("target"), step.get("value")
     timeout = step.get("timeout_ms", 2000)
@@ -312,6 +334,7 @@ async def _step(page: Any, step: dict, revision: dict, state: dict) -> Any:
             await loc.select_option(value=value, timeout=timeout)
             return {"completed": True}
         if action == "click":
+            await _guard_native_form_submit(loc, timeout)
             await loc.click(timeout=timeout)
             if state["blocked_navigation"]:
                 raise Issue("点击后试图离开登记范围。", "UNVERIFIED")
@@ -343,6 +366,7 @@ async def _step(page: Any, step: dict, revision: dict, state: dict) -> Any:
                 raise Issue("表格超过采集预算。", "UNVERIFIED")
             return {"rows": result["rows"]}
         if action == "download":
+            await _guard_native_form_submit(loc, timeout)
             state["csv"] = None
             state["csv_meta"] = {}
             async with page.expect_download(timeout=timeout) as info:

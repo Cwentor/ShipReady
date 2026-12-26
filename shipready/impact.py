@@ -6,6 +6,7 @@ import difflib
 import re
 from typing import Any
 from .source_index import SourceIndex, Symbol, source_ref, stable_id
+from .source_graph import DependencyGraph, build_dependency_graph, parse_target, route_target
 
 MAX_CANDIDATES = 8
 MAX_DEPTH = 12
@@ -21,7 +22,7 @@ def _case_id(case: dict) -> str:
     return str(case.get("case_id") or case.get("id") or "")
 
 
-def _target(target: Any) -> str | None:
+def _target(target: Any, service_prefix: str = "/") -> str | None:
     if isinstance(target, str):
         return target[:180] if target else None
     if isinstance(target, dict):
@@ -29,54 +30,71 @@ def _target(target: Any) -> str | None:
             if isinstance(target.get(key), str) and target[key]:
                 return target[key][:180]
         if isinstance(target.get("method"), str) and isinstance(target.get("path"), str):
-            return "route:" + target["method"].upper() + ":" + target["path"]
+            return route_target(target["method"], target["path"], service_prefix)
     return None
 
 
-def _targets_from_row(row: dict) -> set[str]:
+def _targets_from_row(row: dict, service_prefix: str = "/") -> set[str]:
     targets = set()
     for field in ("target", "test_id", "target_id", "selector"):
-        target = _target(row.get(field))
+        target = _target(row.get(field), service_prefix)
         if target:
             targets.add(target)
-    if isinstance(row.get("method"), str) and isinstance(row.get("path"), str):
-        targets.add("route:" + row["method"].upper() + ":" + row["path"])
+    request = route_target(row.get("method"), row.get("path"), service_prefix)
+    if request:
+        targets.add(request)
     op = row.get("operation")
     if isinstance(op, dict):
-        t = _target(op)
+        t = _target(op, service_prefix)
         if t:
             targets.add(t)
     return targets
 
 
-def case_targets(case: dict) -> set[str]:
-    """Assertions identify the observed feature; action targets alone do not."""
-    asserted = {target for row in _records(case.get("assertions")) for target in _targets_from_row(row)}
+def _api_step(case: dict, step_id: str | None) -> dict | None:
+    rows = [row for row in _records(case.get("steps")) if row.get("action") == "api" and
+            (step_id is None or row.get("step_id") == step_id)]
+    return rows[0] if len(rows) == 1 else None
+
+
+def case_targets(case: dict, service_prefix: str = "/") -> set[str]:
+    """Assertions identify features; API assertions use their pinned request."""
+    asserted: set[str] = set()
+    for row in _records(case.get("assertions")):
+        asserted.update(_targets_from_row(row, service_prefix))
+        if str(row.get("kind", "")).startswith("api_"):
+            step = _api_step(case, row.get("step_id"))
+            if step is not None:
+                asserted.update(_targets_from_row(step, service_prefix))
     if asserted:
         return asserted
-    return {target for row in _records(case.get("steps")) for target in _targets_from_row(row)}
+    return {target for row in _records(case.get("steps")) for target in _targets_from_row(row, service_prefix)}
 
 
-def observation_targets(obs: dict, case: dict | None = None) -> set[str]:
-    explicit = _targets_from_row(obs)
-    if explicit:
-        return explicit
+def observation_targets(obs: dict, case: dict | None = None, service_prefix: str = "/") -> set[str]:
     if not case:
-        return set()
-    assertion_id = obs.get("assertion_id")
+        return _targets_from_row(obs, service_prefix)
+    assertion_id, step_id = obs.get("assertion_id"), obs.get("step_id")
+    # A direct API measurement pins its request step. An end-of-case
+    # assertion with several possible calls does not name a unique route.
+    if str(obs.get("kind", "")).startswith("api_"):
+        step = _api_step(case, step_id)
+        return _targets_from_row(step, service_prefix) if step is not None else set()
     for assertion in _records(case.get("assertions")):
         if assertion_id and assertion_id == (assertion.get("assertion_id") or assertion.get("id")):
-            result = _targets_from_row(assertion)
+            result = _targets_from_row(assertion, service_prefix)
             if result:
                 return result
-    step_id = obs.get("step_id")
+    explicit = _targets_from_row(obs, service_prefix)
+    if explicit:
+        return explicit
     if step_id:
         for step in _records(case.get("steps")):
             if step_id == (step.get("step_id") or step.get("id")):
-                result = _targets_from_row(step)
+                result = _targets_from_row(step, service_prefix)
                 if result:
                     return result
-    return case_targets(case)
+    return case_targets(case, service_prefix)
 
 
 def _changed_lines(before: str, after: str) -> set[int] | None:
@@ -94,6 +112,10 @@ def actual_changes(index: SourceIndex, parent: SourceIndex | None, diff: dict | 
     """Find changed current-version symbols, not lines fabricated from a diff."""
     if parent is None or diff is None:
         return [], []
+    if (parent.project_id != index.project_id or diff.get("project_id", index.project_id) != index.project_id or
+            diff.get("from_revision", parent.revision) != parent.revision or
+            diff.get("to_revision", index.revision) != index.revision):
+        return [], ["变更范围与固定项目/版本不一致，未引用差异。"]
     unknown = []
     refs: dict[str, Symbol] = {}
     if diff.get("deleted"):
@@ -141,9 +163,9 @@ def actual_changes(index: SourceIndex, parent: SourceIndex | None, diff: dict | 
     return sorted(refs.values(), key=lambda r: (r.path, r.start_line, r.symbol)), list(dict.fromkeys(unknown))
 
 
-def _graph(index: SourceIndex):
+def _graph(graph: DependencyGraph):
     outgoing, incoming = defaultdict(list), defaultdict(list)
-    for edge in index.edges:
+    for edge in (*graph.call_edges, *graph.http_edges):
         outgoing[edge["from_ref_id"]].append(edge)
         incoming[edge["to_ref_id"]].append(edge)
     return outgoing, incoming
@@ -155,7 +177,9 @@ def _tokens(text: str) -> set[str]:
 
 
 def rank_candidates(index: SourceIndex, run: dict, cases: list[dict], changes: list[Symbol],
-                    verified_evidence_ids: set[str]) -> list[dict]:
+                    verified_evidence_ids: set[str], *,
+                    verified_observations: set[tuple[str, str]] | None = None,
+                    service_prefix: str = "/", graph: DependencyGraph | None = None) -> list[dict]:
     """Static and trace-linked candidates for verified failed observations only.
 
     Loaded files provide context, not call coverage. No source line is declared
@@ -163,7 +187,10 @@ def rank_candidates(index: SourceIndex, run: dict, cases: list[dict], changes: l
     """
     case_map = {_case_id(case): case for case in cases}
     change_ids = {s.ref_id for s in changes}
-    outgoing, _incoming = _graph(index)
+    graph = graph or build_dependency_graph(index)
+    outgoing, _incoming = _graph(graph)
+    mounted_refs = {route.ref_id for route in graph.routes if route.mounting_known}
+    can_follow_http = run.get("mode") in {"service", "combined"}
     ranked: dict[str, dict] = {}
 
     def add(ref: Symbol, points: int, reason: str, evidences: list[str], cid: str, basis: str):
@@ -183,34 +210,64 @@ def rank_candidates(index: SourceIndex, run: dict, cases: list[dict], changes: l
     failures = [obs for obs in _records(run.get("observations")) if obs.get("status") == "FAIL"]
     for obs in failures:
         cid = str(obs.get("case_id", ""))
-        evidence = sorted({str(e) for e in obs.get("evidence_ids", []) if e in verified_evidence_ids})
+        if verified_observations is not None and (cid, obs.get("assertion_id")) not in verified_observations:
+            continue
+        evidence = sorted({str(e) for e in obs.get("evidence_ids", []) if isinstance(e, str) and e in verified_evidence_ids})
         if not evidence:
             continue
         case = case_map.get(cid, {})
-        targets = observation_targets(obs, case)
+        targets = observation_targets(obs, case, service_prefix)
         traces = _records(obs.get("trace_refs"))
         loaded = {t.get("path") for t in traces if t.get("kind") == "loaded_asset" and isinstance(t.get("path"), str)}
         # Legacy trace_refs contain loaded assets/context, not independently
         # verified call frames. The runtime link API validates its own evidence;
         # do not promote an unsealed stack-shaped dict to actual execution.
-        roots = [s for s in index.symbols.values() if targets & s.targets and s.symbol != "<module>"]
+        routed: set[str] = set()
+        route_refs: set[str] = set()
+        for target in sorted(targets):
+            matches = graph.matching(target)
+            if matches:
+                routed.add(target)
+                if len(matches) <= 12:
+                    route_refs.update(r.ref_id for r in matches)
+        legacy_targets = targets - routed
+        def local_targets(ref):
+            matches = legacy_targets & ref.targets
+            if ref.ref_id in mounted_refs:
+                # A known mounted declaration is not also registered at its
+                # raw decorator path. Match that concrete contract only.
+                return {target for target in matches if not target.startswith("route:")}
+            return matches
+        roots = [s for s in index.symbols.values() if
+                 s.ref_id in route_refs or (local_targets(s) and s.symbol != "<module>")]
         if not roots:
-            roots = [s for s in index.symbols.values() if targets & s.targets]
-        queue = deque((s.ref_id, 0) for s in roots)
+            roots = [s for s in index.symbols.values() if local_targets(s)]
+        queue = deque((s.ref_id, 0, False) for s in roots)
         visited: set[str] = set()
         while queue and len(visited) < MAX_VISITED:
-            ident, depth = queue.popleft()
+            ident, depth, via_http = queue.popleft()
             if ident in visited or depth > MAX_DEPTH:
                 continue
             visited.add(ident)
             ref = index.symbols[ident]
             score = 105 - min(depth, 10) * 7 + (70 if ident in change_ids else 0) + (5 if ref.path in loaded else 0)
-            reason = ("静态 DOM/路由绑定匹配失败断言的目标。" if depth == 0 else
-                      "失败断言所绑定的功能存在到此符号的静态调用路径。")
+            if depth == 0 and ident in route_refs:
+                reason = "已批准接口步骤的方法和具体路径匹配静态路由声明；保留所有有界候选，不证明实际执行。"
+            elif depth == 0 and any(target.startswith("route:") for target in local_targets(ref)):
+                reason = "失败目标只匹配未核实挂载的局部路由声明；完整路径或服务执行未知。"
+                score -= 18
+            elif depth == 0:
+                reason = "静态 DOM 绑定匹配失败断言的目标。"
+            elif via_http:
+                reason = "失败目标存在含 HTTP 契约候选的静态依赖路径；未验证应用实际调用。"
+            else:
+                reason = "失败断言所绑定的功能存在到此符号的静态调用路径。"
             if ident in change_ids:
                 reason += " 此符号相较父版本已发生变更。"
             add(ref, score, reason, evidence, cid, "static")
-            queue.extend((edge["to_ref_id"], depth + 1) for edge in outgoing.get(ident, []))
+            queue.extend((edge["to_ref_id"], depth + 1, via_http or edge["relation"] == "http_contract_candidate")
+                         for edge in outgoing.get(ident, [])
+                         if edge["relation"] != "http_contract_candidate" or can_follow_http)
         # Only promote heuristics if a matching symbol/field or loaded changed file exists.
         terms = _tokens(" ".join([str(case.get("title", "")), *sorted(targets)]))
         for ref in index.symbols.values():
@@ -229,10 +286,12 @@ def rank_candidates(index: SourceIndex, run: dict, cases: list[dict], changes: l
 
 
 def build_impact(index: SourceIndex, run: dict, cases: list[dict], seeds: list[Symbol],
-                 known_unknowns: list[str], *, kind: str, candidates: list[dict]) -> dict:
+                 known_unknowns: list[str], *, kind: str, candidates: list[dict],
+                 service_prefix: str = "/", graph: DependencyGraph | None = None) -> dict:
     """Follow caller edges in reverse; each feature retains its actual edge IDs."""
-    _outgoing, incoming = _graph(index)
-    unknowns = list(known_unknowns) + list(index.limitations)
+    graph = graph or build_dependency_graph(index)
+    _outgoing, incoming = _graph(graph)
+    unknowns = list(known_unknowns) + list(index.limitations) + list(graph.unknowns)
     if index.source_binding != "verified":
         unknowns.append("尚未核实运行服务或产物对应此源码版本；所有关系均为候选。")
     case_by_target: dict[str, list[dict]] = defaultdict(list)
@@ -241,9 +300,23 @@ def build_impact(index: SourceIndex, run: dict, cases: list[dict], seeds: list[S
     for case in cases:
         if case not in approved:
             unknowns.append("运行固定用例版本尚未批准、已退役或无法核实；不自动推荐，需人工重新审批：" + _case_id(case))
+    route_targets_by_ref: dict[str, set[str]] = defaultdict(set)
+    route_templates_by_ref: dict[str, set[str]] = defaultdict(set)
+    for route in graph.routes:
+        if route.mounting_known:
+            route_templates_by_ref[route.ref_id].add("route:" + route.method + ":" + route.path)
     for case in approved:
-        for target in case_targets(case):
+        for target in case_targets(case, service_prefix):
             case_by_target[target].append(case)
+            if parse_target(target):
+                matches = graph.matching(target)
+                if len(matches) > 12:
+                    unknowns.append("批准用例的静态 HTTP 路由候选超出预算，需扩大回归。")
+                    continue
+                for route in matches:
+                    route_targets_by_ref[route.ref_id].add(target)
+                if len(matches) > 1:
+                    unknowns.append("批准用例匹配多个静态路由，需扩大回归而不是只选一个。")
     paths: dict[str, tuple[list[str], list[dict]]] = {}
     queue = deque(([ref.ref_id], []) for ref in seeds)
     while queue and len(paths) < MAX_VISITED:
@@ -285,7 +358,13 @@ def build_impact(index: SourceIndex, run: dict, cases: list[dict], seeds: list[S
             related[node] = source_ref(index, index.symbols[node], reason="存在通向变更或候选符号的静态调用链。", kind="related")
         edge_map.update({edge["edge_id"]: edge for edge in edges})
         ref = index.symbols[node]
-        targets = sorted(ref.targets) if ref.symbol != "<module>" else []  # Module-level event wiring is not a value-flow link.
+        targets = set(ref.targets) if ref.symbol != "<module>" else set()
+        if route_templates_by_ref.get(node):
+            # A mounted route's literal prefix is canonical; keep concrete
+            # approved paths when a parameterized handler covers them.
+            targets = {t for t in targets if not t.startswith("route:")}
+            targets.update(route_targets_by_ref.get(node) or route_templates_by_ref[node])
+        targets = sorted(targets)
         # Avoid showing duplicate id/test-ID aliases when a case uses one of them.
         bound = [target for target in targets if target in case_by_target]
         unmatched = [target for target in targets if target not in case_by_target and
@@ -300,7 +379,9 @@ def build_impact(index: SourceIndex, run: dict, cases: list[dict], seeds: list[S
             features[feature_key] = {"feature_id": feature_id, "target_id": target, "name": target,
                 "case_ids": case_ids, "path_ref_ids": refs, "path_ids": [edge["edge_id"] for edge in edges],
                 "relationship": "direct" if len(edges) <= 1 else "indirect", "basis": "static",
-                "reason": "静态绑定与调用路径；实际行为须通过回归测试验证。"}
+                "reason": ("含前端请求到后端处理函数的静态 HTTP 契约候选；实际调用和影响待复测。"
+                           if any(e["relation"] == "http_contract_candidate" for e in edges) else
+                           "静态绑定与调用路径；实际行为须通过回归测试验证。")}
             recommended.update(case_ids)
     if seeds and not features:
         unknowns.append("未找到可核验的目标到符号关系；不能据此认定功能不受影响。")
@@ -310,6 +391,7 @@ def build_impact(index: SourceIndex, run: dict, cases: list[dict], seeds: list[S
         unknowns.append("没有可安全索引的源码符号。")
     # Unknown coverage means test more, not claim that unrelated features are broken.
     expanded = bool(unknowns)
+    directly_matched = set(recommended)
     if expanded:
         recommended.update(_case_id(case) for case in approved if _case_id(case))
     unique_unknowns = list(dict.fromkeys(unknowns))
@@ -319,6 +401,13 @@ def build_impact(index: SourceIndex, run: dict, cases: list[dict], seeds: list[S
             "affected_features": list(features.values()), "recommended_case_ids": sorted(recommended),
             "recommended_case_versions": {_case_id(case): case["case_version"] for case in approved
                                           if _case_id(case) in recommended},
+            "regression_recommendations": [
+                {"case_id": _case_id(case), "case_version": case["case_version"],
+                 "basis": "static_dependency_candidate" if _case_id(case) in directly_matched else "expanded_due_to_unknowns",
+                 "feature_ids": sorted(f["feature_id"] for f in features.values() if _case_id(case) in f["case_ids"]),
+                 "auto_execute": False}
+                for case in sorted(approved, key=_case_id) if _case_id(case) in recommended
+            ],
             "unknowns": unique_unknowns, "expand_regression": expanded,
             "limitations": ["静态声明、调用关系与实测证据不同。影响路径仅建议复测，不等于已失败。",
                             "动态派发、运行时生成的代码和缺失 source map 可能隐藏关联。"]}

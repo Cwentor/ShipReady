@@ -27,6 +27,7 @@ ID=re.compile(r"agentanalysis_[0-9a-f]{32}\Z")
 DIGEST=re.compile(r"[0-9a-f]{64}\Z")
 TOKEN=re.compile(r"[A-Za-z0-9_-]{32,128}\Z")
 TERMINAL={"complete","blocked","cancelled","expired"}
+WORKER_FAILURES=("WORKER_UNAVAILABLE","WORKER_PERMISSION_DENIED","WORKER_TIMEOUT","WORKER_RESULT_UNAVAILABLE")
 
 
 class WorkOrderError(RuntimeError):
@@ -105,11 +106,16 @@ def _client(base_url):
 
 def _call(client,method,path,body=None,want=200):
     # Do not print server error bodies, raw request/model data or capabilities.
-    try:r=client.request(method,path,**({"json":body} if body is not None else {}))
+    try:
+        with client.stream(method,path,**({"json":body} if body is not None else {})) as r:
+            if r.status_code!=want:
+                raise WorkOrderError(f"Local service returned HTTP {r.status_code} ({method} work order operation).")
+            data=bytearray()
+            for chunk in r.iter_bytes(8192):
+                _require(len(data)+len(chunk)<=128000,"Local work order response exceeds the permitted size.")
+                data.extend(chunk)
+        return _decode(data,128000)
     except httpx.HTTPError:raise WorkOrderError("Local work order request failed; do not retry submissions automatically.") from None
-    if r.status_code!=want:
-        raise WorkOrderError(f"Local service returned HTTP {r.status_code} ({method} work order operation).")
-    return _decode(r.content,128000)
 
 
 def _request(value):
@@ -199,6 +205,24 @@ def submit_work_order(client,control_path,control,output,worker_model):
     return {"job_id":job,"status":result.get("status"),"worker_submission_received":result.get("worker_submission_received")}
 
 
+def decline_work_order(client,control_path,control,reason_code):
+    """Record an operator-observed blocker without a model result or a retry."""
+    _require(reason_code in WORKER_FAILURES,"Provide one supported fixed work order failure reason.")
+    job=control["job_id"];p=Path(control_path)
+    row=_forget_if_terminal(client,p,job)
+    _require(row and row.get("status")=="claimed" and row.get("project_id")==control["project_id"],
+             "Lease is no longer claimed for this project.")
+    try:
+        result=_call(client,"POST",BASE+"/jobs/"+job+"/decline",
+                     {"lease_capability":control["lease_capability"],"project_id":control["project_id"],
+                      "reason_code":reason_code})
+    except WorkOrderError:
+        _forget_if_terminal(client,p,job)
+        raise
+    if result.get("status") in TERMINAL:p.unlink(missing_ok=True)
+    return {k:result[k] for k in ("job_id","status","failure_reason_code","worker_submission_received")}
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     sub=parser.add_subparsers(dest="command",required=True)
@@ -210,6 +234,9 @@ def main():
     send.add_argument("--directory",type=Path,required=True)
     send.add_argument("--output",type=Path,required=True)
     send.add_argument("--worker-model",choices=[MODEL],required=True)
+    decline=sub.add_parser("decline",help="end one lease with an operator-observed failure, no model answer")
+    decline.add_argument("--directory",type=Path,required=True)
+    decline.add_argument("--reason-code",choices=WORKER_FAILURES,required=True)
     cancel=sub.add_parser("cancel",help="cancel the private claimed work order")
     cancel.add_argument("--directory",type=Path,required=True)
     args=parser.parse_args()
@@ -232,6 +259,8 @@ def main():
                 if args.command=="submit":
                     output=_read_json(args.output,16000)
                     result=submit_work_order(client,path,control,output,args.worker_model)
+                elif args.command=="decline":
+                    result=decline_work_order(client,path,control,args.reason_code)
                 else:
                     result=_call(client,"POST",BASE+"/jobs/"+control["job_id"]+"/cancel")
                     if result.get("status") in TERMINAL:path.unlink(missing_ok=True)

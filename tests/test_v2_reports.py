@@ -80,7 +80,7 @@ class AdditiveContractTests(unittest.TestCase):
                 self.assertEqual(client.get("/api/health").json()["fixture_ids"], ["good", "faulty"])
                 ready = client.get("/api/v2/health").json()
                 self.assertEqual(ready["status"], "ok")
-                self.assertEqual(set(ready["components"]), {"v2_projects","v2_cases","v2_runs","v2_source","v2_analysis","v2_knowledge","v2_api_coverage","v2_reports"})
+                self.assertEqual(set(ready["components"]), {"v2_projects","v2_cases","v2_runs","v2_source","v2_analysis","v2_knowledge","v2_api_coverage","v2_reports", "v2_environment", "v2_project_profile", "v2_scenarios", "v2_runtime_events", "v2_model_status"})
                 self.assertEqual(ready["missing"], [])
 
     def test_report_evidence_qualification_and_export_escaping(self):

@@ -87,11 +87,17 @@ def digest(value) -> str:
     return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
 
 
-def prompt(task: str) -> str:
+def prompt(task: str, data: dict | None = None) -> str:
     if task not in TASKS:
         raise GatewayError("Unknown local advisory task")
-    return (PROMPTS / "local_common.txt").read_text(encoding="utf-8").strip() + "\n" + (
+    system = (PROMPTS / "local_common.txt").read_text(encoding="utf-8").strip() + "\n" + (
         PROMPTS / f"local_{task.lower()}.txt").read_text(encoding="utf-8").strip()
+    if task in {"T3", "T5"} and data and data.get("trace_summary"):
+        # Add interpretation only for the opted-in metadata packet. Preserve
+        # the default prompts, model settings and previously validated path.
+        system += ("\n可选 trace_evidence_ids=[TR1] 引用时序/服务自报；"
+                   "不证明后台执行、源码、因果或完整覆盖。事实与源码仍用原证据字段。")
+    return system
 
 
 @dataclass(frozen=True)
@@ -100,8 +106,8 @@ class LocalSettings:
     max_tokens: int
 
     @classmethod
-    def configured(cls) -> "LocalSettings":
-        s = GatewaySettings.from_env()
+    def configured(cls, env=None) -> "LocalSettings":
+        s = GatewaySettings.from_env(env)
         # Never accept a remote provider even if the old fixture gateway
         # supports one. Literal loopback, explicit port, exact Ollama route.
         try:
@@ -129,7 +135,7 @@ _OUTPUT_DOMAINS = {
     "evidence_ids": "evidence", "source_ref_ids": "sources", "source_ref_id": "sources",
     "retest_case_ids": "cases", "case_ids": "cases", "feature_id": "features",
     "path_ids": "paths", "target_id": "targets", "requirement_refs": "rules",
-    "oracle_source": "rules",
+    "oracle_source": "rules", "trace_evidence_ids": "trace",
 }
 
 
@@ -176,6 +182,8 @@ def compact_payload(task: str, source: dict) -> tuple[dict, dict[str, dict[str, 
         for row in data.get("features", []):
             replace_list(row, "path_ids", "paths")
             replace_list(row, "case_ids", "cases")
+    if task in {"T3", "T5"}:
+        rows("trace", "TR", "trace_summary", "evidence_id")
     return data, reverse
 
 
@@ -191,7 +199,7 @@ def restore_references(value, reverse: dict[str, dict[str, str]], field: str | N
 
 def input_size(task: str, data: dict) -> int:
     compact, _ = compact_payload(task, data)
-    return len(prompt(task).encode("utf-8")) + len(canonical(compact).encode("utf-8"))
+    return len(prompt(task, data).encode("utf-8")) + len(canonical(compact).encode("utf-8"))
 
 
 def fits(task: str, data: dict, max_tokens: int = MAX_OUTPUT) -> bool:
@@ -308,13 +316,26 @@ class Impacts(Strict):
     limitations: StrList
 
 
+class TraceDiagnosis(Diagnosis):
+    trace_evidence_ids: list[Id] = Field(default_factory=list, max_length=1)
+
+
+class TraceImpacts(Impacts):
+    trace_evidence_ids: list[Id] = Field(default_factory=list, max_length=1)
+
+
 SCHEMAS = {"T1": Rules, "T2": Drafts, "T3": Diagnosis, "T4": Suggestions, "T5": Impacts}
+_TRACE_SCHEMAS = {"T3": TraceDiagnosis, "T5": TraceImpacts}
+
+
+def _schema(task: str, data: dict):
+    return _TRACE_SCHEMAS[task] if task in _TRACE_SCHEMAS and data.get("trace_summary") else SCHEMAS[task]
 
 
 def response_schema(task: str, reverse: dict[str, dict[str, str]], data: dict) -> dict:
     """Grammar constrains keys, types and known alias values; server validation
     still independently checks every reference and exact snippet match."""
-    schema = SCHEMAS[task].model_json_schema()
+    schema = _schema(task, data).model_json_schema()
     def visit(node):
         if isinstance(node, dict):
             props = node.get("properties", {})
@@ -403,7 +424,7 @@ def _refs(values: list[str], allow: set[str], *, mandatory: bool = False) -> Non
 _REFERENCE_FIELDS = {
     "passage_ids", "requirement_refs", "target_id", "oracle_source",
     "evidence_ids", "source_ref_ids", "source_ref_id", "retest_case_ids",
-    "feature_id", "path_ids", "case_ids",
+    "feature_id", "path_ids", "case_ids", "trace_evidence_ids",
 }
 
 
@@ -430,10 +451,14 @@ def _safe_output(value, field: str | None = None) -> None:
 def validate_output(task: str, data: dict, content: str) -> dict:
     try:
         parsed = _exhaustive_json(content)
-        result = SCHEMAS[task].model_validate(parsed, strict=True).model_dump()
+        result = _schema(task, data).model_validate(parsed, strict=True).model_dump()
     except (GatewayError, KeyError, ValidationError, TypeError, ValueError, RecursionError):
         raise GatewayError("模型返回无效 JSON 或不符合严格任务结构") from None
     _safe_output(result)
+    if "trace_evidence_ids" in result:
+        # Trace references are separate from functional observations, static
+        # source refs and impact paths. Never use one as proof of the other.
+        _refs(result["trace_evidence_ids"], _ids(data.get("trace_summary", []), "evidence_id"))
     if task == "T1":
         allowed = _ids(data.get("passages", []), "id")
         for row in result["rules"]:
@@ -533,7 +558,7 @@ async def request_local(settings: LocalSettings, task: str, data: dict, *, trans
     compact, reverse = compact_payload(task, data)
     payload = {
         "model": g.model,
-        "messages": [{"role": "system", "content": prompt(task)},
+        "messages": [{"role": "system", "content": prompt(task, data)},
                      {"role": "user", "content": canonical(compact)}],
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "shipready_" + task.lower(), "strict": True, "schema": response_schema(task, reverse, compact)}},
