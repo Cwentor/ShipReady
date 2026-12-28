@@ -178,9 +178,12 @@ def _case_verdict(observations: list[dict]) -> str:
         return "UNVERIFIED"
     return "PASS"
 
-def get_run(run_id: str) -> dict:
-    """A view revalidates referenced evidence; history is never overwritten."""
+def get_run(run_id: str, *, include_ledger: bool = True) -> dict:
+    """Revalidate evidence without rewriting history; expose the additive audit only on detail views."""
     record = _get_raw(run_id)
+    if "owner_operation_manifest" in record:
+        from .v2_owner_runs import project_owner_view
+        return project_owner_view(record,include_ledger)
     availability = {}
     for e in record["evidence"]:
         try:
@@ -210,6 +213,18 @@ def get_run(run_id: str) -> dict:
     if invalid_cases and record["status"] not in _ACTIVE | {"CANCELLED"}:
         record["recorded_status"] = record["status"]
         record["status"] = record["functional_status"] = _verdict(record["cases"])
+    if include_ledger:
+        from .verdict_ledger import project_ledger
+        # Projection cannot manufacture a business result if the pinned scope
+        # is absent or differs from the evidence. Preserve legacy read views.
+        try:
+            record["verdict_ledger"] = project_ledger(record)
+        except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
+            record["verdict_ledger"] = {"schema":"VerdictLedger/v1", "status":"UNVERIFIED",
+                "entries":[], "limitations":["独立审计账本不可核验；原有业务记录保持不变。"]}
+    else:
+        # List views do not return every frozen requirement and assertion.
+        record.pop("oracle_scope", None)
     return record
 
 def _finish(record: dict, status: str, message: str) -> None:
@@ -244,20 +259,46 @@ def _recheck_generated_cases(revision: dict, cases: list[dict]) -> None:
         validate_scenario_run(revision, current)
 
 
+def _recheck_frozen_run(run_id: str, revision: dict, cases: list[dict]) -> None:
+    """Queue-time proof is rechecked directly before any target action."""
+    from .execution_plan import verify_execution_plan
+    from .oracle_manifest import revalidate_frozen_selected_oracles
+    from .v2_projects import get_revision
+    from .v2_knowledge import validate_requirement_refs
+    record = _get_raw(run_id)
+    plans = record.get("execution_plans")
+    scope = record.get("oracle_scope")
+    if not isinstance(plans, list) or len(plans) != len(cases) or not isinstance(scope, dict):
+        error(409, "EXECUTION_PLAN_MISSING", "本轮缺少固定执行计划或独立预期范围。")
+    current_revision = get_revision(record["project_id"], record["revision"])
+    current_cases = []
+    for pinned, plan in zip(cases, plans):
+        current = get_case(pinned["case_id"], pinned["case_version"])
+        if current.get("rule_digest") != pinned.get("rule_digest") or not verify_execution_plan(plan, current_revision, current):
+            error(409, "EXECUTION_PLAN_STALE", "用例批准、执行计划或目标已失效；未执行目标动作。")
+        validate_requirement_refs(record["project_id"], current.get("requirement_refs", []))
+        from .v62_cases import is_document_draft, validate_document_draft
+        if is_document_draft(current):
+            validate_document_draft(current,current_revision)
+        current_cases.append(current)
+    revalidate_frozen_selected_oracles(current_revision, current_cases, scope, plans)
+
+
 async def _execute(run_id: str, revision: dict, cases: list[dict], capacity) -> None:
     try:
         from .v2_execution import execute_cases
         async with capacity:
-            if any(is_generated_case(case) for case in cases):
-                try:
+            try:
+                await asyncio.to_thread(_recheck_frozen_run, run_id, revision, cases)
+                if any(is_generated_case(case) for case in cases):
                     await asyncio.to_thread(_recheck_generated_cases, revision, cases)
-                except HTTPException:
-                    def withdrawn(record):
-                        message = "生成用例的批准或固定独立预期在排队期间失效；未执行本轮。"
-                        _uncompleted(record, "BLOCKED", message)
-                        _finish(record, "BLOCKED", message)
-                    _mutate(run_id, withdrawn)
-                    return
+            except HTTPException:
+                def withdrawn(record):
+                    message = "用例批准、执行计划或固定独立预期在排队期间失效；未执行本轮。"
+                    _uncompleted(record, "BLOCKED", message)
+                    _finish(record, "BLOCKED", message)
+                _mutate(run_id, withdrawn)
+                return
             def begin(record):
                 _set_status(record, "RUNNING")
                 _event(record, "run.started", "开始确定性验收，未调用模型。")
@@ -351,23 +392,38 @@ async def create_run(project_id: str, revision: str, case_ids: list[str], case_v
         error(422, "INVALID_SCENARIO_ISOLATION", "隔离确认必须为明确的布尔值。", "confirm_scenario_isolated_target")
     needs_isolation = project.get("mode") in {"service", "combined"} and any(is_generated_case(c) for c in cases)
     from .v2_knowledge import validate_requirement_refs
+    from .v62_cases import is_document_draft, validate_document_draft, recheck_document_draft_transaction
+    document_proofs = {}
     for c in cases:
         if c["project_id"] != project_id:
             error(409, "CASE_PROJECT_MISMATCH", "用例不属于指定项目。")
         if c["review_state"] != "approved":
             error(409, "CASE_NOT_APPROVED", "仅已人工批准的用例版本可执行。")
+        if any(step.get("action") == "enter" for step in c.get("steps", [])):
+            error(409, "OWNER_ONLY_TRIGGER", "回车是独立业主通道限定触发；普通隔离执行器不得执行。")
         validate_requirement_refs(project_id,c.get("requirement_refs",[]))
+        if is_document_draft(c):
+            document_proofs[(c["case_id"], c["case_version"])] = validate_document_draft(c, project)
         if is_generated_case(c):
             from .v2_scenarios import validate_scenario_run
             validate_scenario_run(project, c)
     if needs_isolation and confirm_scenario_isolated_target is not True:
         error(409, "SCENARIO_ISOLATED_TARGET_REQUIRED",
               "本轮须重新确认运行目标是已授权、仅含合成数据的隔离实例。", "confirm_scenario_isolated_target")
+    from .execution_plan import build_execution_plan
+    from .oracle_manifest import freeze_run_oracles
+    # Plans are produced by the registered project and already approved case,
+    # never supplied by the caller. The strict runtime guard remains the authority
+    # for any actual UI trigger. No owner-lane authorization is granted here.
+    plans = [build_execution_plan(project, c) for c in cases]
+    scope = freeze_run_oracles(project, cases, execution_plans=plans)
     run_id = new_id("run")
     record = {"run_id": run_id, "id": run_id, "project_id": project_id, "revision": revision,
               "functional_status": "QUEUED", "status": "QUEUED", "created_at": utc_now(), "finished_at":None,
               "cases":[], "observations":[], "evidence":[], "events":[],
-              "planned_cases":[_plan_view(c) for c in cases], "model_mode":"mock",
+              "planned_cases":[{**_plan_view(c), "execution_plan_digest":p["plan_digest"]}
+                               for c,p in zip(cases,plans)],
+              "execution_plans":plans, "oracle_scope":scope, "model_mode":"mock",
               "source_binding":project.get("source_binding","unverified"), "mode":project.get("mode"),
               "backend_trace_service_authorized":bool((project.get("service") or {}).get("authorized") is True and
                                                       (project.get("service") or {}).get("backend_trace_authorized") is True)}
@@ -377,6 +433,11 @@ async def create_run(project_id: str, revision: str, case_ids: list[str], case_v
     directory = data_dir()
     with _db() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
+        if document_proofs:
+            from .v2_cases import _load as load_case, _row as case_row
+            for (cid, version), proof in document_proofs.items():
+                current=case_row(load_case(conn,cid,version))
+                recheck_document_draft_transaction(conn,current,proof,require_approved=True)
         pending = conn.execute("SELECT count(*) FROM v2_runs WHERE status IN ('QUEUED','RUNNING')").fetchone()[0]
         if pending >= 8:
             error(429, "RUN_QUEUE_FULL", "浏览器待处理队列已满。")
@@ -396,6 +457,9 @@ async def create_run(project_id: str, revision: str, case_ids: list[str], case_v
 
 @router.post("/runs", status_code=202)
 async def run_create(request: Request, payload: dict = Body(...)) -> dict:
+    if payload.get("execution_lane")=="OWNER_TARGET":
+        from .v2_owner_runs import create_owner_operation_run
+        return await create_owner_operation_run(payload,getattr(request.app.state,"capacity",None))
     if set(payload) - {"project_id", "revision", "case_ids", "case_versions", "confirm_scenario_isolated_target"}:
         error(422, "INVALID_RUN", "运行请求包含未知字段。")
     return await create_run(payload.get("project_id"), payload.get("revision"), payload.get("case_ids"),
@@ -412,11 +476,20 @@ def run_list(project_id: str | None = None, limit: int = 100, offset: int = 0) -
         else:
             rows = conn.execute("SELECT run_id FROM v2_runs WHERE project_id=? ORDER BY created_at DESC,run_id DESC LIMIT ? OFFSET ?",
                                 (project_id,limit,offset)).fetchall()
-    return [get_run(r["run_id"]) for r in rows]
+    return [get_run(r["run_id"], include_ledger=False) for r in rows]
 
 @router.get("/runs/{run_id}")
 def run_detail(run_id: str) -> dict:
     return get_run(run_id)
+
+def _cancel_task_once(task: asyncio.Task | None) -> None:
+    # A successful cancel already schedules CancelledError. Re-cancelling
+    # during browser/context/Playwright cleanup can interrupt the very awaits
+    # that unwind the first request. Shutdown must join the original cleanup,
+    # not inject another cancellation into it.
+    if task is not None and not task.done() and task.cancelling() == 0:
+        task.cancel()
+
 
 async def cancel_run(run_id: str) -> dict:
     def cancel(record):
@@ -428,8 +501,7 @@ async def cancel_run(run_id: str) -> dict:
         if record["status"] != "CANCELLED":
             error(409, "RUN_TERMINAL", "已完成运行不可取消。")
     task = _TASKS.get((data_dir(),run_id))
-    if task:
-        task.cancel()
+    _cancel_task_once(task)
     return get_run(run_id)
 
 @router.post("/runs/{run_id}/cancel")
@@ -616,7 +688,7 @@ async def shutdown_runs() -> None:
             _uncompleted(record,"BLOCKED","服务停止，未完成运行。")
             _finish(record,"BLOCKED","运行随服务停止。")
         _mutate(run_id,stop)
-        task.cancel()
+        _cancel_task_once(task)
     if tasks:
         await asyncio.gather(*(t for _,t in tasks),return_exceptions=True)
     _CAPACITY.pop((directory,asyncio.get_running_loop()),None)

@@ -20,6 +20,7 @@ TASKS = ("T1", "T2", "T3", "T4", "T5")
 
 class ModelMode(StrEnum):
     LOCAL_QWEN = "LOCAL_QWEN"
+    API = "API"
     CODEX_CLI = "CODEX_CLI"
     SOL_AGENT = "SOL_AGENT"
     OFFLINE = "OFFLINE"
@@ -29,19 +30,39 @@ class ModelMode(StrEnum):
 class InlineAdapter:
     mode: ModelMode
 
-    def configured(self) -> local.LocalSettings | sol.SolSettings:
+    def configured(self, *, public_only=False) -> local.LocalSettings | local.APISettings | sol.SolSettings:
         if self.mode == ModelMode.CODEX_CLI:
             return sol.SolSettings.configured()
         if self.mode == ModelMode.LOCAL_QWEN:
-            return local.LocalSettings.configured()
+            return local.LocalSettings.configured(public_only=public_only)
+        if self.mode == ModelMode.API:
+            return local.APISettings.configured(public_only=public_only)
         raise GatewayError("没有可执行的进程内模型适配器。")
 
-    async def request(self, settings: local.LocalSettings | sol.SolSettings, task: str,
-                      data: dict, *, on_parsing=None) -> local.Response:
+    def dispatch_digest(self,settings,task,data):
+        if self.mode==ModelMode.CODEX_CLI and isinstance(settings,sol.SolSettings):
+            return sol.dispatch_digest(task,data)
+        if self.mode==ModelMode.API and isinstance(settings,local.APISettings):
+            return local.digest(local.api_payload(settings,task,data)[2])
+        if self.mode==ModelMode.LOCAL_QWEN and isinstance(settings,local.LocalSettings):
+            compact,reverse=local.compact_payload(task,data)
+            # Same local Chat Completions body; never include auth headers.
+            return local.digest({"model":settings.gateway.model,
+                "messages":[{"role":"system","content":local.prompt(task,data)},
+                            {"role":"user","content":local.canonical(compact)}],
+                "response_format":{"type":"json_schema","json_schema":{"name":"shipready_"+task.lower(),
+                    "strict":True,"schema":local.response_schema(task,reverse,compact)}},
+                "max_tokens":settings.max_tokens,"reasoning_effort":"none","temperature":0,"stream":False})
+        raise GatewayError("分析适配器与现有模型设置不一致。")
+
+    async def request(self, settings: local.LocalSettings | local.APISettings | sol.SolSettings, task: str,
+                      data: dict, *, on_parsing=None,on_event=None) -> local.Response:
         if task not in TASKS:
             raise GatewayError("不支持此分析任务。")
         if self.mode == ModelMode.CODEX_CLI and isinstance(settings, sol.SolSettings):
-            return await sol.request_sol(settings, task, data, on_parsing=on_parsing)
+            return await sol.request_sol(settings, task, data, on_parsing=on_parsing,**({"on_event":on_event} if on_event else {}))
+        if self.mode == ModelMode.API and isinstance(settings, local.APISettings):
+            return await local.request_api(settings,task,data,on_parsing=on_parsing)
         if self.mode == ModelMode.LOCAL_QWEN and isinstance(settings, local.LocalSettings):
             return await local.request_local(settings, task, data, on_parsing=on_parsing)
         raise GatewayError("分析适配器与现有模型设置不一致。")
@@ -49,6 +70,7 @@ class InlineAdapter:
 
 _INLINE = {
     "local": InlineAdapter(ModelMode.LOCAL_QWEN),
+    "api": InlineAdapter(ModelMode.API),
     "sol": InlineAdapter(ModelMode.CODEX_CLI),
 }
 
@@ -60,14 +82,7 @@ def inline_adapter(provider: str) -> InlineAdapter:
         raise GatewayError("没有可执行的进程内模型适配器。") from None
 
 
-_PUBLIC_LOCAL_SETTINGS = frozenset({
-    "SHIPREADY_LIVE_ENABLED", "SHIPREADY_API_BASE_URL", "SHIPREADY_MODEL", "SHIPREADY_MODEL_TOKEN_FIELD",
-    "SHIPREADY_MODEL_ALLOW_LOOPBACK_HTTP", "SHIPREADY_MODEL_TIMEOUT_S", "SHIPREADY_MODEL_MAX_TOKENS",
-    "SHIPREADY_MODEL_MAX_RETRIES", "SHIPREADY_MODEL_CALL_BUDGET",
-})
-
-
-def mode_configurations() -> list[dict]:
+def mode_configurations(*,include_api=False) -> list[dict]:
     """Redacted config observations, never including any credential or probe.
 
     CLI login and model/server readiness are deliberately not inferred from an
@@ -84,18 +99,19 @@ def mode_configurations() -> list[dict]:
                 "requires_cloud_consent": external, "requires_trusted_operator": trusted_operator,
                 "automatic_cloud_call": False}
 
-    if os.environ.get("SHIPREADY_LIVE_ENABLED") != "1":
-        qwen = ("DISABLED", "LOCAL_QWEN_DISABLED")
-    else:
-        config = {key: os.environ[key] for key in _PUBLIC_LOCAL_SETTINGS if key in os.environ}
-        if "SHIPREADY_API_KEY" in set(os.environ):
-            config["SHIPREADY_API_KEY"] = "presence-not-verified"
+    def configured_state(provider,prefix):
+        status=local.provider_enablement(provider)
+        source=local.provider_configuration_source(provider)
+        if status=="DISABLED":return ("DISABLED",prefix+"_DISABLED"),source
+        if status=="UNCONFIGURED":
+            return ("BLOCKED",prefix+"_DEDICATED_CONFIGURATION_MISSING_OR_INVALID"),source
         try:
-            local.LocalSettings.configured(config)
-        except GatewayError:
-            qwen = ("BLOCKED", "LOCAL_QWEN_CONFIGURATION_MISSING_OR_INVALID")
-        else:
-            qwen = ("CONFIGURED_UNVERIFIED", "LOCAL_QWEN_NOT_PROBED")
+            if provider=="local":local.LocalSettings.configured(public_only=True)
+            else:local.APISettings.configured(public_only=True)
+        except GatewayError:return ("BLOCKED",prefix+"_CONFIGURATION_MISSING_OR_INVALID"),source
+        return ("CONFIGURED_UNVERIFIED",prefix+"_NOT_PROBED"),source
+
+    qwen,qwen_source=configured_state("local","LOCAL_QWEN")
     if not sol.enabled():
         cli = ("DISABLED", "CODEX_CLI_DISABLED")
     else:
@@ -108,9 +124,19 @@ def mode_configurations() -> list[dict]:
             cli = ("CONFIGURED_UNVERIFIED", "CODEX_CLI_EXECUTABLE_AND_LOGIN_NOT_PROBED")
     worker = (("OPERATOR_REQUIRED", "SOL_AGENT_NO_PLATFORM_DISPATCH") if agent_enabled()
               else ("DISABLED", "SOL_AGENT_DISABLED"))
-    return [
+    modes = [
         record(ModelMode.LOCAL_QWEN, *qwen, local.MODEL, "local_http"),
         record(ModelMode.CODEX_CLI, *cli, sol.MODEL, "codex_subprocess", external=True),
         record(ModelMode.SOL_AGENT, *worker, sol.MODEL, "operator_work_order", external=True, trusted_operator=True),
         record(ModelMode.OFFLINE, "AVAILABLE", "DETERMINISTIC_ACCEPTANCE_WITHOUT_MODEL", None, "none"),
     ]
+
+    modes[0].update(configuration_source=qwen_source,
+                    auth_mode="NONE_LOOPBACK" if qwen_source==local.QWEN_ENV else "LEGACY_CONFIGURED_KEY")
+    if include_api:
+        from .v6_model_profile import API_LABEL
+        api_state,api_source=configured_state("api","API")
+        row=record(ModelMode.API,*api_state,API_LABEL,"configured_http_api",external=True)
+        row.update(configuration_source=api_source,auth_mode="CONFIGURED_KEY_PRESENCE_ONLY")
+        modes.insert(1,row)
+    return modes

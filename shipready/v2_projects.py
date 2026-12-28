@@ -595,7 +595,14 @@ def _payload(payload: ImportInput | dict[str, Any]) -> ImportInput:
         error(422, "INVALID_IMPORT", "Invalid import fields or missing required project data", field)
 
 
-def create_revision(payload: ImportInput | dict[str, Any], project_id: str | None = None) -> dict[str, Any]:
+def create_revision(
+    payload: ImportInput | dict[str, Any], project_id: str | None = None, *,
+    stage_loader: Callable[[_Stage], None] | None = None,
+    expected_digest: str | None = None,
+    reject_duplicates: bool = False,
+) -> dict[str, Any]:
+    # Internal staged-byte entry point for the smart importer. HTTP payloads
+    # cannot set any of these keyword-only controls; legacy import is unchanged.
     request = _payload(payload)
     service = _validate_service(request.service)
     if project_id is None:
@@ -622,13 +629,19 @@ def create_revision(payload: ImportInput | dict[str, Any], project_id: str | Non
             error(409, "INVALID_SNAPSHOT", "Snapshot storage directory is a link")
         stage_path = Path(tempfile.mkdtemp(prefix="upload-", dir=stage_parent))
         stage = _Stage(stage_path)
-        if request.files is not None:
-            stage.folder(request.files)
-        if request.zip_base64 is not None:
-            stage.archive(request.zip_base64)
+        if stage_loader is not None:
+            stage_loader(stage)
+        else:
+            if request.files is not None:
+                stage.folder(request.files)
+            if request.zip_base64 is not None:
+                stage.archive(request.zip_base64)
         if not stage.files and request.mode != "service":
             error(422, "EMPTY_SNAPSHOT", "No supported project files remain after exclusions", "files")
         files = sorted(stage.files, key=lambda f: f["path"])
+        digest = _content_digest(files)
+        if expected_digest is not None and digest != expected_digest:
+            error(409, "IMPORT_CHANGED", "Uploaded bytes or filtering changed after preflight; inspect again")
         recognized = _recognize(stage_path, files, request)
         with closing(connect()) as db:
             _schema(db)
@@ -650,6 +663,11 @@ def create_revision(payload: ImportInput | dict[str, Any], project_id: str | Non
                     count = db.execute("SELECT COUNT(*) FROM v2_project_revisions WHERE project_id=?", (project_id,)).fetchone()[0]
                     if count >= MAX_REVISIONS:
                         error(409, "REVISION_LIMIT", "Project revision limit has been reached")
+                if reject_duplicates and db.execute(
+                    "SELECT 1 FROM v2_project_revisions WHERE json_extract(metadata_json,'$.content_digest')=? LIMIT 1",
+                    (digest,),
+                ).fetchone() is not None:
+                    error(409, "DUPLICATE_SNAPSHOT", "A matching revision now exists; inspect again and explicitly choose")
                 created_at = utc_now()
                 metadata = {
                     "project_id": project_id,
@@ -659,11 +677,13 @@ def create_revision(payload: ImportInput | dict[str, Any], project_id: str | Non
                     "mode": request.mode,
                     "files": files,
                     "ignored": sorted(stage.ignored, key=lambda f: f["path"]),
-                    "content_digest": _content_digest(files),
+                    "content_digest": digest,
                     "created_at": created_at,
                     "service": service,
                     **recognized,
                 }
+                if stage_loader is not None and hasattr(stage, "smart_import"):
+                    metadata["smart_import"] = stage.smart_import
                 final.parent.mkdir(parents=True, exist_ok=True)
                 if _is_link(final.parent.parent) or _is_link(final.parent):
                     error(409, "INVALID_SNAPSHOT", "Snapshot storage directory is a link")

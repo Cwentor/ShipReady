@@ -14,8 +14,10 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import sol
+from . import sol, dispatch_receipts as receipts
 from . import local_analysis as la
+from . import model_document_policy as private_docs
+from . import v6_model_profile as routes
 from .model_dispatch import inline_adapter
 from .model_gateway import GatewayError, model_call_lock
 from .v2_common import connect, data_dir, error, new_id, utc_now
@@ -70,7 +72,7 @@ class AnalysisRequest(Strict):
     rules: list[RuleInput] = Field(default_factory=list, max_length=24)
     targets: list[TargetInput] = Field(default_factory=list, max_length=40)
     related_job_id: str | None = Field(default=None, max_length=120)
-    provider: Literal["local", "sol"] = "local"
+    provider: Literal["local", "sol", "api"] = "local"
     cloud_consent: bool = False
     include_runtime_trace: bool = False
     preview_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
@@ -94,6 +96,7 @@ def _db():
             output_json TEXT, limitations_json TEXT NOT NULL)""")
         conn.execute("CREATE INDEX IF NOT EXISTS v2_analysis_cache ON v2_analysis_jobs(cache_key,status)")
         conn.execute("CREATE INDEX IF NOT EXISTS v2_analysis_run ON v2_analysis_jobs(run_id)")
+        receipts.ensure_schema(conn)
         conn.commit()
         with conn:
             yield conn
@@ -107,13 +110,21 @@ def _project(project_id: str, revision: str | None = None) -> dict:
 
 
 def _permitted(req):
+    profile=routes.policy_for_project(req.project_id)
+    if not profile.permits(req.provider):
+        return False
+    if not profile.legacy and (not req.preview_digest or not _authorized(req.project_id)):
+        return False
     if req.provider == "sol":
         return sol.enabled() and req.cloud_consent and bool(req.preview_digest)
+    if req.provider == "api":
+        return not profile.legacy and req.cloud_consent and bool(req.preview_digest) and _authorized(req.project_id)
     return _authorized(req.project_id)
 
 
-def _settings(req):
-    return inline_adapter(req.provider).configured()
+def _settings(req, *,public_only=False):
+    adapter=inline_adapter(req.provider)
+    return adapter.configured(public_only=public_only) if req.provider=="api" else adapter.configured()
 
 
 def _authorized(project_id: str) -> bool:
@@ -159,6 +170,9 @@ async def set_authorization(project_id: str, payload: Authorization):
                 (project_id, sol.MODEL))]
             db.execute("""UPDATE v2_analysis_jobs SET status='cancelled',phase='cancelled',finished_at=?
                          WHERE project_id=? AND model IS NOT ? AND status IN ('queued','running')""", (utc_now(), project_id, sol.MODEL))
+            for jid in cancelled:
+                row=db.execute("SELECT * FROM v2_analysis_jobs WHERE job_id=?",(jid,)).fetchone()
+                receipts.record(db,row,"cancelled",validation_status="CANCELLED")
     for job in cancelled:
         task = _TASKS.get((str(data_dir()), job))
         if task:
@@ -166,7 +180,7 @@ async def set_authorization(project_id: str, payload: Authorization):
     return _auth_payload(project_id)
 
 
-def _status(row) -> dict:
+def _status(row,db=None) -> dict:
     item = dict(row)
     output = json.loads(item.pop("output_json") or "{}")
     limitations = json.loads(item.pop("limitations_json"))
@@ -185,21 +199,24 @@ def _status(row) -> dict:
     item["expand_regression"] = output.get("expand_regression", False)
     item["advisory_only"] = True
     item["drafts_require_review"] = True
+    item["dispatch_receipt"]=receipts.summary(db,item["job_id"]) if db is not None else None
+    item["original_model_opinion"]=routes.original_opinion(db,item)
+    if item["dispatch_receipt"] and item["dispatch_receipt"]["provider"]=="API":item["provider"]="api"
     return item
 
 
 def get_analysis(job_id: str) -> dict:
     with _db() as db:
         row = db.execute("SELECT * FROM v2_analysis_jobs WHERE job_id=?", (job_id,)).fetchone()
-    if row is None:
-        error(404, "ANALYSIS_NOT_FOUND", "分析任务不存在。")
-    return _status(row)
+        if row is None:
+            error(404, "ANALYSIS_NOT_FOUND", "分析任务不存在。")
+        return _status(row,db)
 
 
 def list_analysis(run_id: str) -> list[dict]:
     with _db() as db:
         values = db.execute("SELECT * FROM v2_analysis_jobs WHERE run_id=? ORDER BY created_at,job_id", (run_id,))
-        return [_status(row) for row in values]
+        return [_status(row,db) for row in values]
 
 
 @router.get("/analysis")
@@ -212,7 +229,7 @@ def analysis_list(project_id: str, run_id: str | None = None):
         else:
             rows = db.execute("SELECT * FROM v2_analysis_jobs WHERE project_id=? ORDER BY created_at DESC LIMIT 100",
                               (project_id,))
-        return [_status(row) for row in rows]
+        return [_status(row,db) for row in rows]
 
 
 @router.get("/analysis/{job_id}")
@@ -220,14 +237,41 @@ def analysis_detail(job_id: str):
     return get_analysis(job_id)
 
 
-def _job_update(job_id: str, fields: dict, statuses: tuple[str, ...] = _ACTIVE) -> bool:
+def _job_update(job_id: str, fields: dict, statuses: tuple[str, ...] = _ACTIVE, *, event=None, receipt=None,
+                profile_guard=None, opinion=None) -> bool:
     # Field names are trusted internal constants, never derived from requests.
     with _db() as db:
+        if profile_guard is not None:
+            project_id,provider,binding=profile_guard
+            db.execute("BEGIN IMMEDIATE")
+            if not routes.matches(project_id,provider,binding,db):
+                row=db.execute("SELECT * FROM v2_analysis_jobs WHERE job_id=?",(job_id,)).fetchone()
+                if row is not None and row["status"] in _ACTIVE:
+                    limits=json.loads(row["limitations_json"])+[routes.CHANGED]
+                    db.execute("UPDATE v2_analysis_jobs SET status='cancelled',phase='cancelled',finished_at=?,limitations_json=? WHERE job_id=?",
+                               (utc_now(),la.canonical(limits),job_id))
+                    receipts.record(db,row,"cancelled",validation_status="CANCELLED",evidence={"reason_code":"MODEL_PROFILE_CHANGED"})
+                return False
         sql = ",".join(f"{key}=?" for key in fields)
         where = ",".join("?" for _ in statuses)
         cur = db.execute(f"UPDATE v2_analysis_jobs SET {sql} WHERE job_id=? AND status IN ({where})",
                          (*fields.values(), job_id, *statuses))
+        if cur.rowcount:
+            automatic={"complete":("validated","VERIFIED"),"blocked":("rejected","BLOCKED"),"cancelled":("cancelled","CANCELLED")}
+            chosen,state=automatic.get(fields.get("status"),(None,None))
+            if event or chosen:
+                row=db.execute("SELECT * FROM v2_analysis_jobs WHERE job_id=?",(job_id,)).fetchone()
+                meta=dict(receipt or {})
+                if state:meta.setdefault("validation_status",state)
+                receipts.record(db,row,event or chosen,**meta)
+                if opinion is not None and fields.get("status")=="complete":routes.record_opinion(db,row,opinion)
         return cur.rowcount == 1
+
+
+def _dispatch_event(job_id,event,**meta):
+    with _db() as db:
+        row=db.execute("SELECT * FROM v2_analysis_jobs WHERE job_id=?",(job_id,)).fetchone()
+        if row is not None:receipts.record(db,row,event,**meta)
 
 
 @router.post("/analysis/{job_id}/cancel")
@@ -247,12 +291,13 @@ def recover_interrupted_analysis() -> None:
     from .v2_agent_analysis import recover_interrupted
     recover_interrupted()
     with _db() as db:
-        rows = list(db.execute("SELECT job_id,limitations_json FROM v2_analysis_jobs WHERE status IN ('queued','running')"))
+        rows = list(db.execute("SELECT * FROM v2_analysis_jobs WHERE status IN ('queued','running')"))
         for row in rows:
             limits = json.loads(row["limitations_json"]) + ["服务已重启，未完成分析不会自动重试。"]
             db.execute("""UPDATE v2_analysis_jobs SET status='blocked',phase='blocked',finished_at=?,limitations_json=?
                         WHERE job_id=? AND status IN ('queued','running')""",
                        (utc_now(), la.canonical(limits), row["job_id"]))
+            receipts.record(db,row,"interrupted",validation_status="BLOCKED")
 
 
 async def shutdown_analysis() -> None:
@@ -780,14 +825,40 @@ def _prepare(req: AnalysisRequest):
     if req.include_runtime_trace and req.task not in {"T3", "T5"}:
         error(422, "TRACE_NOT_APPLICABLE", "仅 T3 和 T5 接受可选运行时摘要。")
     data, case_id, omissions, identity = _build(req)
+    profile=routes.policy_for_project(req.project_id)
     policy: dict = {"mode": "model"}
+    if not profile.legacy:identity["model_profile"]=profile.binding
     if req.task in ("T3", "T4", "T5"):
         identity["advisory_safety_revision"] = _ADVISORY_SAFETY_REVISION
+    if req.task == "T4":
+        # Old cached and queued T4 contracts must not be reused by V4.
+        identity["t4_contract_revision"] = la.T4_CONTRACT_REVISION
     if req.task == "T3":
         policy["facts"] = _program_facts(data)
     if req.task in ("T3", "T4") and data.get("source_binding") != "verified":
         policy["mode"] = "program_facts" if req.task == "T3" else "program_blocked"
         omissions.append(_UNVERIFIED_FACTS if req.task == "T3" else _UNVERIFIED_PATCH)
+    if not profile.legacy and req.task in ("T3","T4") and policy["mode"]=="model":
+        # V6 explicit advice never spends a model call on unverified or
+        # evidence-orphaned source snippets. Reuse the already strict work
+        # order source check; retain V2 legacy identities/behavior.
+        from .v2_agent_analysis import _verified_refs
+        if not _verified_refs(req,data):
+            policy["mode"]="program_facts" if req.task=="T3" else "program_blocked"
+            omissions.append("无与失败证据和固定快照共同核验的源码片段；仅保留程序事实，不生成代码建议。")
+    if private_docs.blocked(req.project_id):
+        policy["document_local_only"] = True
+        policy["mode"] = "program_facts" if req.task == "T3" else "program_blocked"
+        identity["document_policy"] = private_docs.POLICY_REVISION
+        omissions.append(private_docs.NOTICE)
+        # This is not a model preview: no original text, titles, values,
+        # source snippets or document passages from the prepared input.
+        data = {}
+    if not profile.permits(req.provider):
+        policy["route_blocked"]=True
+        policy["mode"]="program_facts" if req.task=="T3" else "program_blocked"
+        omissions.append(routes.NOTICE)
+        data={}
     if req.task == "T5":
         policy.update(identity["t5_safety"])
         before_budget = la.digest(data)
@@ -805,23 +876,38 @@ def _prepare(req: AnalysisRequest):
     omissions = list(dict.fromkeys(omissions))
     if req.provider == "sol":
         identity["cloud"] = [sol.MODEL, sol.PROTOCOL]
-    input_digest = la.digest({"identity": identity, "input": data, "prompt": la.prompt(req.task, data)})
     settings = None
     if policy["mode"] == "model":
         try:
-            settings = _settings(req)
+            settings = _settings(req,public_only=True) if req.provider=="api" else _settings(req)
         except GatewayError:
             pass
-    fitted = policy["mode"] != "model" or la.fits(req.task, data)
+    # A V6 explicit preview binds the same local environment configuration
+    # digest; provider destination/model cannot change after consent.
+    if not profile.legacy:
+        identity["dispatch_config_digest"]=la.digest(settings.cache_fields()) if settings else None
+    input_digest = la.digest({"identity": identity, "input": data, "prompt": la.prompt(req.task, data)})
+    # Keep the legacy/default two-argument budget contract. The configured
+    # API path can reserve its own checked output budget; every actual
+    # adapter still checks the bound again before its single request.
+    if policy["mode"] != "model":
+        fitted = True
+    elif isinstance(settings, la.APISettings) and settings.max_tokens != la.MAX_OUTPUT:
+        fitted = la.fits(req.task, data, settings.max_tokens)
+    else:
+        fitted = la.fits(req.task, data)
+    # After digest computation: do not change old V2 work-order/cache identities.
+    policy["profile_binding"]=profile.binding
     return data, case_id, omissions, input_digest, settings, fitted, policy
 
 
 @router.post("/analysis/preview")
 def preview(req: AnalysisRequest):
     data, case_id, omissions, input_digest, settings, fitted, policy = _prepare(req)
-    allowed = sol.enabled() if req.provider == "sol" else _authorized(req.project_id)
+    legacy=policy["profile_binding"]["legacy_compatibility"]
+    allowed = (sol.enabled() and (legacy or _authorized(req.project_id))) if req.provider=="sol" else _authorized(req.project_id)
     mode = policy["mode"]
-    if mode == "program_blocked":
+    if policy.get("route_blocked") or mode == "program_blocked":
         status = "blocked"
     elif mode == "program_facts":
         status = "ready" if allowed else "authorization_required"
@@ -830,18 +916,29 @@ def preview(req: AnalysisRequest):
                   "ready" if allowed else "authorization_required")
     model_input, aliases = la.compact_payload(req.task, data) if mode == "model" else ({}, {})
     limitations = ([] if fitted else ["必要资料超出分析输入预算。"])
-    if mode == "program_facts":
+    if policy.get("route_blocked"):
+        limitations.append(routes.NOTICE)
+    elif policy.get("document_local_only"):
+        limitations.append(private_docs.NOTICE)
+    elif mode == "program_facts":
         limitations.append(_UNVERIFIED_FACTS)
     elif mode == "program_blocked":
         limitations.append(_UNVERIFIED_PATCH)
     elif settings is None:
-        limitations.append("Sol 未启用或找不到 Codex。" if req.provider == "sol" else "本地模型未启用或配置不符合回环千问要求。")
+        limitations.append("Sol 未启用或找不到 Codex。" if req.provider=="sol" else
+            "API 未配置或不可用；不回退其他通道。" if req.provider=="api" else "本地模型未启用或配置不符合回环千问要求。")
     return {"project_id": req.project_id, "revision": req.revision, "task": req.task,
             "run_id": req.run_id, "case_id": case_id, "authorized": allowed, "status": status,
             "input": data, "model_input": model_input, "reference_aliases": aliases,
             "input_bytes": la.input_size(req.task, data) if mode == "model" else 0,
-            "preview_digest": input_digest, "omissions": omissions, "model": sol.MODEL if req.provider == "sol" else la.MODEL,
-            "local_only": req.provider == "local", "limitations": limitations,
+             "preview_digest": input_digest, "omissions": omissions, "model": sol.MODEL if req.provider=="sol" else routes.API_LABEL if req.provider=="api" else la.MODEL,
+             "local_only": req.provider=="local" or (isinstance(settings,la.APISettings) and settings.local_only), "limitations": limitations,
+            "provider":req.provider,"model_profile":policy["profile_binding"],"route_blocked":bool(policy.get("route_blocked")),
+            "requires_cloud_consent":req.provider in ("sol","api"),"automatic_fallback":False,
+            "cost":{"estimated_amount":None,"currency":None,"max_output_tokens":settings.max_tokens if isinstance(settings,(la.LocalSettings,la.APISettings)) else None,
+                    "timeout_s":settings.gateway.timeout_s if isinstance(settings,(la.LocalSettings,la.APISettings)) else sol._INFERENCE_TIMEOUT if isinstance(settings,sol.SolSettings) else None,
+                    "note":"未核实模型价格；仅显示输入预算与最大输出限制。"},
+            "mode": mode, "document_local_only": bool(policy.get("document_local_only")),
             "trace_status": policy.get("trace_status", "not_requested"), "trace_summary": model_input.get("trace_summary", [])}
 
 
@@ -909,40 +1006,68 @@ def _postvalidate(task: str, data: dict, output: dict, project_id: str, policy: 
     return output
 
 
-async def _execute(job_id: str, req: AnalysisRequest, data: dict, settings: la.LocalSettings | sol.SolSettings, queued_at: float, policy: dict):
+async def _execute(job_id: str, req: AnalysisRequest, data: dict, settings: la.LocalSettings | la.APISettings | sol.SolSettings, queued_at: float, policy: dict):
     started = None
     try:
         async with model_call_lock():
-            if not _permitted(req):
+            if not _permitted(req) or not routes.matches(req.project_id,req.provider,policy["profile_binding"]):
                 _job_update(job_id, {"status": "cancelled", "phase": "cancelled", "finished_at": utc_now()})
                 return
+            if private_docs.blocked(req.project_id):
+                raise GatewayError(private_docs.NOTICE)
             current_settings = _settings(req)
-            if current_settings.cache_fields() != settings.cache_fields():
+            if current_settings.cache_fields()!=settings.cache_fields():
                 raise GatewayError("模型配置在排队期间变化，请重新预览。")
-            if req.task in {"T3", "T4", "T5"}:
+            if isinstance(settings,(la.LocalSettings,la.APISettings)):
+                from secrets import compare_digest
+                if not compare_digest(current_settings.gateway.api_key,settings.gateway.api_key):
+                    raise GatewayError("模型授权配置在排队期间变化，请重新预览。")
+            if req.task in {"T3", "T4", "T5"} or not policy["profile_binding"]["legacy_compatibility"]:
                 _, _, _, current_digest, _, fitted, _ = _prepare(req)
                 if not fitted or current_digest != get_analysis(job_id)["input_digest"]:
                     raise GatewayError("已保存的证据或分析输入发生变化，请重新预览。")
+            # Recheck after rebuilding the preview and before recording a
+            # model dispatch attempt; queued T1/T2 tasks cannot bypass policy.
+            if private_docs.blocked(req.project_id):
+                raise GatewayError(private_docs.NOTICE)
             started = time.monotonic()
             if not _job_update(job_id, {"status": "running", "phase": "inference",
                                        "started_at": utc_now(), "queue_ms": round((started - queued_at) * 1000),
-                                       "calls": 1}, ("queued",)):
+                                       "calls": 1}, ("queued",),event="dispatch_requested",
+                               receipt={"evidence":{"platform_dispatch_requested":True},
+                                        "timings":{"queue_ms":round((started-queued_at)*1000)}},
+                               profile_guard=(req.project_id,req.provider,policy["profile_binding"])):
                 return
             def parsing():
                 _job_update(job_id, {"phase": "parsing"}, ("running",))
-            result = await inline_adapter(req.provider).request(settings, req.task, data, on_parsing=parsing)
+            def dispatch_event(kind,**meta):
+                _dispatch_event(job_id,kind,**meta)
+            result = await inline_adapter(req.provider).request(settings, req.task, data, on_parsing=parsing,on_event=dispatch_event)
+            if req.provider in ("local","api"):
+                # The adapter returns validated content, not original HTTP wire
+                # bytes. Never mislabel its canonical digest as provider proof.
+                _dispatch_event(job_id,"response_received",response_digest=la.digest(result.output),
+                                evidence={"response_digest_kind":"canonical_validated_adapter_output"},
+                                timings={"provider_roundtrip_ms":result.inference_ms,"inference_ms":None})
+            validation_start=time.monotonic()
+            from copy import deepcopy
+            opinion=deepcopy(result.output) if not policy["profile_binding"]["legacy_compatibility"] else None
             output = _postvalidate(req.task, data, result.output, req.project_id, policy)
-            if req.task in {"T3", "T4", "T5"}:
+            if req.task in {"T3", "T4", "T5"} or not policy["profile_binding"]["legacy_compatibility"]:
                 _, _, _, current_digest, _, fitted, _ = _prepare(req)
                 if not fitted or current_digest != get_analysis(job_id)["input_digest"]:
                     raise GatewayError("推理期间证据或分析输入发生变化，本次建议不保存。")
-            if not _permitted(req):
+            if not _permitted(req) or not routes.matches(req.project_id,req.provider,policy["profile_binding"]):
                 _job_update(job_id, {"status": "cancelled", "phase": "cancelled", "finished_at": utc_now()})
                 return
             _job_update(job_id, {"status": "complete", "phase": "complete", "finished_at": utc_now(),
                 "output_json": la.canonical(output), "input_tokens": result.input_tokens,
-                "output_tokens": result.output_tokens, "inference_ms": result.inference_ms,
-                "parse_ms": result.parse_ms, "duration_ms": round((time.monotonic() - queued_at) * 1000)}, ("running",))
+                "output_tokens": result.output_tokens, "inference_ms": result.inference_ms if req.provider=="local" else None,
+                "parse_ms": result.parse_ms, "duration_ms": round((time.monotonic() - queued_at) * 1000)}, ("running",),
+                receipt={"timings":{"validation_ms":round((time.monotonic()-validation_start)*1000),
+                                    "provider_roundtrip_ms":result.inference_ms,"inference_ms":None,
+                                    "lifecycle_ms":round((time.monotonic()-queued_at)*1000)}},
+                profile_guard=(req.project_id,req.provider,policy["profile_binding"]),opinion=opinion)
     except asyncio.CancelledError:
         _job_update(job_id, {"status": "cancelled", "phase": "cancelled", "finished_at": utc_now(),
                             "duration_ms": round((time.monotonic() - queued_at) * 1000)})
@@ -952,7 +1077,9 @@ async def _execute(job_id: str, req: AnalysisRequest, data: dict, settings: la.L
         message = str(exc) if isinstance(exc, GatewayError) else "分析无法完成；功能验收结果保留。"
         _job_update(job_id, {"status": "blocked", "phase": "blocked", "finished_at": utc_now(),
                             "limitations_json": la.canonical(existing["limitations"] + [message]),
-                            "duration_ms": round((time.monotonic() - queued_at) * 1000)})
+                            "duration_ms": round((time.monotonic() - queued_at) * 1000)},
+                    receipt={"evidence":{"reason_code":exc.code if isinstance(exc,sol.SolError) else "ANALYSIS_BLOCKED"},
+                             "timings":{"lifecycle_ms":round((time.monotonic()-queued_at)*1000),"inference_ms":None}})
 
 
 @router.post("/analysis", status_code=202)
@@ -966,6 +1093,12 @@ async def submit(req: AnalysisRequest):
     mode = policy["mode"]
     if req.preview_digest and req.preview_digest != input_digest:
         error(409, "PREVIEW_CHANGED", "分析输入在预览后变化，请重新预览。")
+    if req.provider=="api" and mode=="model" and settings is not None:
+        public_settings=settings
+        try:settings=_settings(req)
+        except GatewayError:settings=None
+        if settings is not None and settings.cache_fields()!=public_settings.cache_fields():
+            error(409,"PREVIEW_CHANGED","API 配置已经变化，请重新预览。")
     key = la.digest({"input": input_digest, "settings": settings.cache_fields() if settings else None})
     job_id = new_id("analysis")
     created_at = utc_now()
@@ -976,12 +1109,16 @@ async def submit(req: AnalysisRequest):
     with _db() as db:
         db.execute("BEGIN IMMEDIATE")
         auth = db.execute("SELECT authorized FROM v2_analysis_auth WHERE project_id=?", (req.project_id,)).fetchone()
-        if req.provider == "local" and (not auth or not auth["authorized"]):
+        if not routes.matches(req.project_id,req.provider,policy["profile_binding"],db):
+            error(409,"MODEL_PROFILE_CHANGED",routes.NOTICE)
+        if (req.provider in ("local","api") or not policy["profile_binding"]["legacy_compatibility"]) and (not auth or not auth["authorized"]):
             error(403, "ANALYSIS_NOT_AUTHORIZED", "授权已撤销；未发送模型请求。")
+        if mode == "model" and private_docs.blocked(req.project_id,db):
+            error(409,"DOCUMENT_MODEL_POLICY_CHANGED",private_docs.NOTICE)
         if mode == "program_facts":
             initial = "complete"
             program_output = la.canonical({"facts": policy["facts"], "hypotheses": [],
-                                           "limitations": [_UNVERIFIED_FACTS]})
+                                           "limitations": [private_docs.NOTICE if policy.get("document_local_only") else _UNVERIFIED_FACTS]})
         elif mode == "program_blocked":
             initial = "blocked"
         elif not fitted or settings is None:
@@ -989,7 +1126,8 @@ async def submit(req: AnalysisRequest):
             if not fitted:
                 limitations.append("必要资料超出 4096 分析输入预算，未发送模型请求。")
             if settings is None:
-                limitations.append("Sol 未启用或找不到 Codex。" if req.provider == "sol" else "本地模型未启用或配置不符合回环千问要求。")
+                limitations.append("Sol 未启用或找不到 Codex。" if req.provider=="sol" else
+            "API 未配置或不可用；不回退其他通道。" if req.provider=="api" else "本地模型未启用或配置不符合回环千问要求。")
         else:
             cached = db.execute("""SELECT output_json FROM v2_analysis_jobs
                 WHERE project_id=? AND revision=? AND cache_key=? AND status='complete'
@@ -1005,9 +1143,17 @@ async def submit(req: AnalysisRequest):
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (job_id, req.project_id, req.revision, req.run_id, case_id, req.task, initial, initial, created_at,
              None if initial == "queued" else created_at, key, input_digest,
-             (sol.MODEL if req.provider == "sol" else la.MODEL) if mode == "model" else None,
+             (sol.MODEL if req.provider=="sol" else routes.API_LABEL if req.provider=="api" else la.MODEL) if mode=="model" else None,
              int(cached_output is not None), la.input_size(req.task, data) if mode == "model" else 0,
              program_output if program_output is not None else cached_output, la.canonical(limitations)))
+        row=db.execute("SELECT * FROM v2_analysis_jobs WHERE job_id=?",(job_id,)).fetchone()
+        adapter=inline_adapter(req.provider)
+        provider=adapter.mode.value if mode=="model" else "OFFLINE"
+        wire_digest=adapter.dispatch_digest(settings,req.task,data) if settings and fitted and mode=="model" else None
+        receipts.record(db,row,"prepared",provider=provider,dispatch_digest=wire_digest)
+        if mode!="model":receipts.record(db,row,"program_only",evidence={"program_only":True},validation_status="NOT_APPLICABLE")
+        elif cached_output is not None:receipts.record(db,row,"cache_reused",evidence={"cache_reused":True},validation_status="CACHED")
+        elif initial=="blocked":receipts.record(db,row,"rejected",validation_status="BLOCKED")
     if initial == "queued":
         key_ = (str(data_dir()), job_id)
         task = asyncio.create_task(_execute(job_id, req, data, settings, time.monotonic(), policy))

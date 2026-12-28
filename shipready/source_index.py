@@ -26,7 +26,7 @@ MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_FILE_BYTES = 384 * 1024
 MAX_SYMBOLS = 1200
 MAX_CALLS = 6000
-PARSER_VERSION = "source-index-v4-dependency-20261226"
+PARSER_VERSION = "source-index-v7-parameter-impact-20261227-file-transport"
 _SOURCE_EXTS = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".vue"}
 _JS_EXTS = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
 _CACHE: OrderedDict[tuple, "SourceIndex"] = OrderedDict()
@@ -80,6 +80,7 @@ class Symbol:
     request_literals: list[dict] = field(default_factory=list)
     request_dynamic: bool = False
     dom_targets_raw: set[str] = field(default_factory=set)
+    syntax_hints: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -96,17 +97,20 @@ class SourceIndex:
     module_edges: list[dict] = field(default_factory=list)
     express_metadata: dict[str, dict] = field(default_factory=dict)
     source_file_hashes: dict[str, str] = field(default_factory=dict)
+    action_bindings: list[dict] = field(default_factory=list)
 
     def snippet(self, ref: Symbol) -> str:
         return "\n".join(self.texts[ref.path].splitlines()[ref.start_line - 1:ref.end_line])
 
 
 class _Markup(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, vue_setup=False) -> None:
         super().__init__(convert_charrefs=True)
+        self.vue_setup=vue_setup
+        self.vue_handlers=[]
         self.aliases: dict[str, set[str]] = defaultdict(set)
         self.scripts: list[tuple[str, bool]] = []
-        self.handlers: list[tuple[str, str, int]] = []
+        self.handlers: list[tuple[str, str, int, str]] = []
         self.page_targets: set[str] = set()
 
     def handle_starttag(self, tag, attrs):
@@ -119,10 +123,15 @@ class _Markup(HTMLParser):
         if tag == "script" and isinstance(attrs.get("src"), str):
             self.scripts.append((attrs["src"], attrs.get("type") == "module"))
         for key, val in attrs.items():
+            if self.vue_setup and isinstance(val,str):
+                event=re.fullmatch(r"(?:@|v-on:)(click|change|input|submit)(?:\.prevent|\.stop)?",key)
+                handler=re.fullmatch(r"\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\(\s*\))?\s*",val)
+                if event and handler:
+                    self.vue_handlers.extend((target,handler[1],self.getpos()[0],event[1]) for target in targets)
             if key.startswith("on") and isinstance(val, str):
                 match = re.fullmatch(r"\s*(?:return\s+)?([\w$]+)\s*\([^;]*\)\s*;?\s*", val)
                 if match:
-                    self.handlers.extend((target, match[1], self.getpos()[0]) for target in targets)
+                    self.handlers.extend((target, match[1], self.getpos()[0], key[2:].lower()) for target in targets)
 
     handle_startendtag = handle_starttag
 
@@ -212,283 +221,34 @@ def _scan_python(path: str, text: str) -> dict:
 
 # Fixed script; only ts.createSourceFile parses JSON-supplied source text.
 # The compiler path is selected from ShipReady's own installed dependencies.
-_TS_SCAN = r"""
-const fs = require('fs');
-const ts = require(process.argv[1]);
-const inputs = JSON.parse(fs.readFileSync(0, 'utf8'));
-const result = [];
-let remainingSymbols = 1200, remainingCalls = 6000, remainingNodes = 360000, remainingRequests = 1200, remainingRouteHints = 1600;
-for (const input of inputs) {
-  const kind = input.ext === '.tsx' ? ts.ScriptKind.TSX : input.ext === '.jsx' ? ts.ScriptKind.JSX :
-    input.ext === '.ts' ? ts.ScriptKind.TS : ts.ScriptKind.JS;
-  const sf = ts.createSourceFile(input.path, input.text, ts.ScriptTarget.Latest, true, kind);
-  const line = pos => sf.getLineAndCharacterOfPosition(Math.min(Math.max(pos,0), sf.end)).line + 1 + input.offset;
-  const rows = [{name:'<module>', local_name:'<module>', start:1+input.offset,
-    end:line(Math.max(0,sf.end-1)),calls:[],targets:[],exported:[],parent:null}];
-  const imports = [], explicitExports = [], warnings = [];
-  const warn = msg => { if(!warnings.includes(msg)) warnings.push(msg); };
-  const pushTarget = (row,t) => {
-    if(t && !row.targets.includes(t)) {
-      if(row.targets.length < 300) row.targets.push(t);
-      else warn('DOM 目标索引预算超限');
-    }
-  };
-  if(--remainingSymbols < 0 || remainingNodes<=0) {
-    result.push({key:input.key,symbols:[],imports:[],warnings:['全局语法索引预算超限']});
-    continue;
-  }
-  const aliases = new Map(), ambiguous = new Set();
-  const modifiers = n => n.modifiers || [];
-  const has = (n,k) => modifiers(n).some(m=>m.kind===k);
-  const nameOf = n => {
-    if (!n) return null;
-    if (ts.isIdentifier(n) || n.kind===ts.SyntaxKind.ThisKeyword || n.kind===ts.SyntaxKind.SuperKeyword) return n.getText(sf);
-    if (ts.isPropertyAccessExpression(n)) { const x=nameOf(n.expression); return x ? x+'.'+n.name.text : null; }
-    return null;
-  };
-  const literal = n => n && (ts.isStringLiteralLike(n)) ? n.text : null;
-  const methods = new Set(['GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS']);
-  // Only a literal absolute path, or a literal prefix ending before a dynamic
-  // query, is a static path. Dynamic path segments are never guessed.
-  const urlPath = n => {
-    let v=literal(n), queryDynamic=false;
-    if(v===null && n && ts.isTemplateExpression(n) && n.head.text.includes('?')) {v=n.head.text;queryDynamic=true;}
-    if(v===null && n && ts.isBinaryExpression(n) && n.operatorToken.kind===ts.SyntaxKind.PlusToken) {
-      let first=n;
-      while(ts.isBinaryExpression(first)&&first.operatorToken.kind===ts.SyntaxKind.PlusToken)first=first.left;
-      let head=literal(first);
-      if(head!==null&&head.includes('?')){v=head;queryDynamic=true;}
-    }
-    if(v===null||v.length>1000||!v.startsWith('/')||v.startsWith('//')||v.includes('\\'))return null;
-    const path=v.split(/[?#]/,1)[0];
-    return path&&path.length<=520?{path,query_dynamic:queryDynamic}:null;
-  };
-  const options = n => {
-    if(!n)return {method:'GET'};
-    if(!ts.isObjectLiteralExpression(n))return null;
-    let method='GET', seen=false;
-    for(const p of n.properties){
-      if(!ts.isPropertyAssignment(p)||(!ts.isIdentifier(p.name)&&!ts.isStringLiteralLike(p.name)))return null;
-      const name=p.name.text;
-      if(name==='method'){
-        if(seen)return null;seen=true;
-        const v=literal(p.initializer);
-        if(v===null||!methods.has(v.toUpperCase()))return null;
-        method=v.toUpperCase();
-      }
-    }
-    return {method};
-  };
-  const httpLiteral = n => {
-    if(!ts.isCallExpression(n))return null;
-    const fn=nameOf(n.expression)||'';
-    if(['fetch','window.fetch','globalThis.fetch'].includes(fn)){
-      const path=urlPath(n.arguments[0]), opt=options(n.arguments[1]);
-      return {recognized:true,record:path&&opt?{...path,...opt,client:'fetch',line:line(n.getStart(sf))}:null};
-    }
-    const m=fn.match(/^axios\.(get|head|post|put|patch|delete|options)$/);
-    if(m){const path=urlPath(n.arguments[0]);return {recognized:true,record:path?{...path,method:m[1].toUpperCase(),client:'axios',line:line(n.getStart(sf))}:null};}
-    return null;
-  };
-  const target = n => {
-    if (!n || !ts.isCallExpression(n)) return null;
-    const fn=nameOf(n.expression)||'', v=literal(n.arguments[0]);
-    if (v===null || v.length>180) return null;
-    if (fn.endsWith('.getElementById') || fn.endsWith('.getByTestId')) return v;
-    if (fn.endsWith('.querySelector') || fn.endsWith('.querySelectorAll')) {
-      const m=v.match(/^#([\w.:\-\u0080-\uffff]+)$/) || v.match(/^\[\s*data-testid\s*=\s*["']?([^"'\]\s]+)["']?\s*\]$/);
-      return m ? m[1] : null;
-    }
-    return null;
-  };
-  const addAlias = (k,v) => {
-    if (!k || !v) return;
-    if(aliases.size >= 600 && !aliases.has(k)) { warn('DOM 别名索引预算超限'); return; }
-    if (aliases.has(k) && aliases.get(k)!==v) { ambiguous.add(k); aliases.delete(k); }
-    else if (!ambiguous.has(k)) aliases.set(k,v);
-  };
-  function pre(n) {
-    if(--remainingNodes < 0) { warn('语法节点预算超限'); return; }
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
-      addAlias(n.name.text,target(n.initializer));
-      if(n.initializer && ts.isObjectLiteralExpression(n.initializer)) {
-        for(const p of n.initializer.properties) if(ts.isPropertyAssignment(p)) addAlias(n.name.text+'.'+p.name.getText(sf),target(p.initializer));
-      }
-    }
-    ts.forEachChild(n,pre);
-  }
-  pre(sf);
-  function visit(n,current,prefix) {
-    if(--remainingNodes < 0) { warn('语法节点预算超限'); return; }
-    if (ts.isImportDeclaration(n) && ts.isStringLiteralLike(n.moduleSpecifier)) {
-      const spec=n.moduleSpecifier.text, c=n.importClause;
-      if(c) {
-        if(c.name) imports.push({local:c.name.text,imported:'default',spec,line:line(n.getStart(sf))});
-        if(c.namedBindings && ts.isNamespaceImport(c.namedBindings)) imports.push({local:c.namedBindings.name.text,imported:'*',spec,line:line(n.getStart(sf))});
-        if(c.namedBindings && ts.isNamedImports(c.namedBindings)) for(const e of c.namedBindings.elements)
-          imports.push({local:e.name.text,imported:(e.propertyName||e.name).text,spec,line:line(n.getStart(sf))});
-      }
-    }
-    if(ts.isExportDeclaration(n) && n.exportClause && ts.isNamedExports(n.exportClause)) {
-      for(const e of n.exportClause.elements) {
-        if(!n.moduleSpecifier) explicitExports.push({local:(e.propertyName||e.name).text,as:e.name.text});
-        else warnings.push('无法解析重复导出链');
-      }
-    }
-    if(ts.isExportAssignment(n) && ts.isIdentifier(n.expression)) explicitExports.push({local:n.expression.text,as:'default'});
-    if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) {
-      const c=n.name ? n.name.text : 'class@'+line(n.getStart(sf));
-      ts.forEachChild(n,x=>visit(x,current,prefix+c+'.')); return;
-    }
-    const isFn=ts.isFunctionDeclaration(n)||ts.isFunctionExpression(n)||ts.isArrowFunction(n)||ts.isMethodDeclaration(n)||
-      ts.isGetAccessorDeclaration(n)||ts.isSetAccessorDeclaration(n)||ts.isConstructorDeclaration(n);
-    if(isFn && n.body) {
-      if(--remainingSymbols < 0) { warn('符号预算超限'); return; }
-      let local=n.name&&n.name.getText(sf);
-      if((ts.isArrowFunction(n)||ts.isFunctionExpression(n)) && n.parent && (ts.isVariableDeclaration(n.parent)||ts.isPropertyAssignment(n.parent))) local=n.parent.name.getText(sf);
-      if(ts.isConstructorDeclaration(n)) local='constructor';
-      if(!local) local='callback@'+line(n.getStart(sf));
-      let startNode=n, exportNode=n;
-      if(n.parent && ts.isVariableDeclaration(n.parent)) {
-        startNode=n.parent; exportNode=n.parent.parent && n.parent.parent.parent || n;
-      }
-      const row={name:prefix+local,local_name:local,start:line(startNode.getStart(sf)),end:line(Math.max(startNode.getStart(sf),n.end-1)),
-        calls:[],targets:[],exported:[],parent:current.name};
-      if(has(exportNode,ts.SyntaxKind.ExportKeyword)) row.exported.push(has(exportNode,ts.SyntaxKind.DefaultKeyword)?'default':local);
-      rows.push(row); visit(n.body,row,prefix+local+'.'); return;
-    }
-    if(ts.isCallExpression(n) || ts.isNewExpression(n)) {
-      const fn=nameOf(n.expression);
-      if(fn) {
-        if(--remainingCalls >= 0) current.calls.push({name:fn,line:line(n.getStart(sf))});
-        else warn('调用边预算超限');
-      } else current.dynamic=true;
-      pushTarget(current,target(n));
-      const http=httpLiteral(n);
-      if(http){
-        if(http.record && remainingRequests>0){remainingRequests--; (current.request_literals??=[]).push(http.record);}
-        else {current.request_dynamic=true;if(http.record)warn('静态请求字面量预算超限');}
-      }
-    }
-    if(ts.isIdentifier(n)||ts.isPropertyAccessExpression(n)) {
-      const key=nameOf(n); if(key && aliases.has(key)) pushTarget(current,aliases.get(key));
-    }
-    if(ts.isElementAccessExpression(n)&&!literal(n.argumentExpression)) current.dynamic=true;
-    ts.forEachChild(n,x=>visit(x,current,prefix));
-  }
-  visit(sf,rows[0],'');
-  for(const e of explicitExports) for(const row of rows) if(row.name===e.local) row.exported.push(e.as);
-  if(sf.parseDiagnostics.length) warnings.push('TypeScript parser reported syntax errors（语法错误）');
-  if(ambiguous.size) warnings.push('DOM 别名存在歧义，已省略');
-  if(imports.length>1200) warn('导入绑定预算超限');
-  // Express candidates use only module-level syntax and explicit framework
-  // imports. Imported application code is never required or executed.
-  const ex={containers:[],imports:[],exports:[],mounts:[],routes:[],unknown:false};
-  const exAliases=new Map(), bindCount=new Map();
-  const count=k=>{if(k)bindCount.set(k,(bindCount.get(k)||0)+1);};
-  const requireOf=n=>!bindCount.has('require') && n && ts.isCallExpression(n) && nameOf(n.expression)==='require' &&
-    n.arguments.length===1 ? literal(n.arguments[0]) : null;
-  const decls=sf.statements.flatMap(s=>ts.isVariableStatement(s)?Array.from(s.declarationList.declarations):[]);
-  for(const d of decls) {
-    if(ts.isIdentifier(d.name)) count(d.name.text);
-    else if(ts.isObjectBindingPattern(d.name)) for(const e of d.name.elements) if(ts.isIdentifier(e.name)) count(e.name.text);
-  }
-  for(const s of sf.statements) {
-    if((ts.isFunctionDeclaration(s)||ts.isClassDeclaration(s))&&s.name)count(s.name.text);
-    if(ts.isImportDeclaration(s)&&s.importClause) {
-      const c=s.importClause;
-      if(c.name)count(c.name.text);
-      if(c.namedBindings&&ts.isNamespaceImport(c.namedBindings)) count(c.namedBindings.name.text);
-      if(c.namedBindings&&ts.isNamedImports(c.namedBindings))for(const e of c.namedBindings.elements)count(e.name.text);
-    }
-  }
-  const bindImport=(local, spec, imported, pos)=>{
-    if(bindCount.get(local)!==1)return;
-    if(spec==='express'){
-      if(imported==='default')exAliases.set(local,'express');
-      if(imported==='*')exAliases.set(local,'express_namespace');
-      if(imported==='Router')exAliases.set(local,'router');
-    }else if(typeof spec==='string'&&spec.startsWith('.')){
-      ex.imports.push({local,spec,imported,line:line(pos)});
-    }
-  };
-  for(const s of sf.statements) {
-    if(ts.isImportDeclaration(s)&&s.importClause&&!s.importClause.isTypeOnly) {
-      const spec=literal(s.moduleSpecifier),c=s.importClause;
-      if(c.name)bindImport(c.name.text,spec,'default',s.getStart(sf));
-      if(c.namedBindings&&ts.isNamespaceImport(c.namedBindings))bindImport(c.namedBindings.name.text,spec,'*',s.getStart(sf));
-      if(c.namedBindings&&ts.isNamedImports(c.namedBindings))for(const e of c.namedBindings.elements)
-        if(!e.isTypeOnly)bindImport(e.name.text,spec,(e.propertyName||e.name).text,s.getStart(sf));
-    }
-  }
-  for(const d of decls) {
-    if(!(d.parent.flags&ts.NodeFlags.Const))continue;
-    const init=d.initializer, spec=requireOf(init);
-    if(spec&&ts.isIdentifier(d.name))bindImport(d.name.text,spec,spec==='express'?'default':'cjs',d.getStart(sf));
-    if(spec&&ts.isObjectBindingPattern(d.name))for(const e of d.name.elements)
-      if(ts.isIdentifier(e.name)&&!e.dotDotDotToken&&!e.initializer)
-        bindImport(e.name.text,spec,e.propertyName?.text||e.name.text,d.getStart(sf));
-  }
-  const pushHint=(key,item)=>{
-    if(remainingRouteHints<=0){ex.unknown=true;warn('Express 静态路由元数据达到预算');return;}
-    remainingRouteHints--;
-    ex[key].push(item);
-  };
-  for(const d of decls) {
-    if(!ts.isIdentifier(d.name)||!d.initializer||!ts.isCallExpression(d.initializer))continue;
-    const local=d.name.text, name=nameOf(d.initializer.expression)||'', alias=exAliases.get(name);
-    const kind=alias==='express'?'Express':
-      alias==='router'||(name.endsWith('.Router')&&['express','express_namespace'].includes(exAliases.get(name.slice(0,-7))))?'ExpressRouter':null;
-    if(!kind)continue;
-    if(!(d.parent.flags&ts.NodeFlags.Const)||bindCount.get(local)!==1){ex.unknown=true;continue;}
-    pushHint('containers',{name:local,kind});
-    const statement=d.parent.parent;
-    if(has(statement,ts.SyntaxKind.ExportKeyword))pushHint('exports',{local,exported:local});
-  }
-  for(const e of explicitExports)pushHint('exports',{local:e.local,exported:e.as});
-  // Include named handler exports for module-to-module route declarations.
-  for(const row of rows) if(row.parent==='<module>'&&row.name===row.local_name)
-    for(const name of row.exported)pushHint('exports',{local:row.name,exported:name});
-  const exKnown=new Set(ex.containers.map(x=>x.name));
-  for(const s of sf.statements) {
-    if(!ts.isExpressionStatement(s))continue;
-    const expr=s.expression;
-    if(ts.isBinaryExpression(expr)&&expr.operatorToken.kind===ts.SyntaxKind.EqualsToken){
-      const left=nameOf(expr.left)||'',right=nameOf(expr.right);
-      if(right&&left==='module.exports')pushHint('exports',{local:right,exported:'cjs'});
-      const named=left.match(/^(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)$/);
-      if(right&&named)pushHint('exports',{local:right,exported:named[1]});
-      continue;
-    }
-    if(!ts.isCallExpression(expr)||!ts.isPropertyAccessExpression(expr.expression))continue;
-    const owner=nameOf(expr.expression.expression), op=expr.expression.name.text, args=expr.arguments;
-    if(!exKnown.has(owner))continue;
-    const pos=line(expr.getStart(sf));
-    if(op==='use'){
-      if(args.length===1||args.length===2){
-        const child=nameOf(args[args.length-1]), mount=args.length===1?'':literal(args[0]);
-        if(child)pushHint('mounts',{owner,child,prefix:mount,line:pos});
-        else if(args.length>1)ex.unknown=true;
-      }else ex.unknown=true;
-      continue;
-    }
-    if(op==='route'||op==='all'){ex.unknown=true;continue;}
-    if(!methods.has(op.toUpperCase())||op!==op.toLowerCase())continue;
-    // Multiple middlewares are not equivalent to a unique handler.
-    const path=literal(args[0]), handler=args.length===2?args[1]:null;
-    if(path===null||!handler){ex.unknown=true;continue;}
-    const handlerName=nameOf(handler);
-    if(handlerName)pushHint('routes',{owner,method:op.toUpperCase(),path,handler:handlerName,line:pos});
-    else if(ts.isArrowFunction(handler)||ts.isFunctionExpression(handler))
-      pushHint('routes',{owner,method:op.toUpperCase(),path,line:pos,
-        handler_start:line(handler.getStart(sf)),handler_end:line(Math.max(handler.getStart(sf),handler.end-1))});
-    else ex.unknown=true;
-  }
-  if(ex.imports.length>240) {ex.imports=ex.imports.slice(0,240);ex.unknown=true;}
-  result.push({key:input.key,symbols:rows,imports:imports.slice(0,1200),warnings,express:ex});
+_TS_SCAN_HASHES = {
+    "6e0ca2c08be80319ba2edf5fb62e6dcfab7e6041b173309a68fc0bcd4d8d88fa",
+    "0e76667dd7491f96ac1e10151ddd7fe779da29f81efa05f1d6c526d93a0f6e68",
 }
-process.stdout.write(JSON.stringify(result));
-"""
+_TS_SCAN_SIZES = {38681, 39333}
+
+
+def _verified_ts_parser() -> Path | None:
+    """Verify the fixed packaged syntax parser, never a project path.
+
+    Exact LF/CRLF versions are separately pinned. This trusts the installed
+    platform directory; it is not a guarantee against hostile local file
+    swaps after verification.
+    """
+    directory = Path(__file__).resolve().parent
+    parser = directory / "source_index_ts.cjs"
+    try:
+        if (parser.is_symlink() or (hasattr(parser, "is_junction") and parser.is_junction())
+                or not parser.is_file() or parser.resolve(strict=True).parent != directory
+                or parser.stat().st_size not in _TS_SCAN_SIZES):
+            return None
+        with parser.open("rb") as stream:
+            raw = stream.read(max(_TS_SCAN_SIZES) + 1)
+        if len(raw) not in _TS_SCAN_SIZES or sha256(raw).hexdigest() not in _TS_SCAN_HASHES:
+            return None
+        return parser
+    except (OSError, ValueError):
+        return None
 
 
 def _scan_js(items: list[dict]) -> tuple[dict[str, dict], list[str]]:
@@ -498,11 +258,14 @@ def _scan_js(items: list[dict]) -> tuple[dict[str, dict], list[str]]:
     compiler = Path(__file__).resolve().parent.parent / "frontend" / "node_modules" / "typescript" / "lib" / "typescript.js"
     if not node or not compiler.is_file():
         return {}, ["本机未找到平台已安装的 TypeScript 解析器，JS/TS 符号和调用图未验证。"]
+    parser = _verified_ts_parser()
+    if parser is None:
+        return {}, ["平台固定 TypeScript 解析脚本缺失或摘要未核验，已省略 JS/TS 调用图。"]
     # Drop Node preload/plugin environment variables; no cwd or project config supplied.
     allowed = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "LANG"}
     env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
     try:
-        result = subprocess.run([node, "-e", _TS_SCAN, str(compiler)], input=json.dumps(items, ensure_ascii=False).encode("utf-8"),
+        result = subprocess.run([node, str(parser), str(compiler)], input=json.dumps(items, ensure_ascii=False).encode("utf-8"),
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, env=env, cwd=compiler.parent,
                                 check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if len(result.stdout) > 12 * 1024 * 1024:
@@ -604,7 +367,7 @@ def _make_symbol(project_id: str, revision: str, path: str, text: str, row: dict
                   str(row.get("local_name") or name), list(row.get("calls") or [])[:MAX_CALLS], set(row.get("targets") or []),
                   list(dict.fromkeys(row.get("exported") or [])), bool(row.get("dynamic")), row.get("parent"),
                   str(row.get("parse_quality") or "static"), list(row.get("request_literals") or [])[:120],
-                  bool(row.get("request_dynamic")), set(row.get("targets") or []))
+                  bool(row.get("request_dynamic")), set(row.get("targets") or []), dict(row.get("syntax_hints") or {}))
 
 
 def build_source_index(root: Path, manifest: dict) -> SourceIndex:
@@ -617,7 +380,7 @@ def build_source_index(root: Path, manifest: dict) -> SourceIndex:
         parser_stamp = (Path(__file__).resolve().parent.parent / "frontend/node_modules/typescript/lib/typescript.js").stat().st_mtime_ns
     except OSError:
         parser_stamp = None
-    key = (str(root.resolve()), project_id, revision, binding, PARSER_VERSION, parser_stamp, fingerprint, tuple(warnings))
+    key = (str(root.resolve()), project_id, revision, binding, PARSER_VERSION, parser_stamp, _verified_ts_parser() is not None, fingerprint, tuple(warnings))
     with _CACHE_LOCK:
         cached = _CACHE.get(key)
         if cached is not None:
@@ -644,7 +407,7 @@ def build_source_index(root: Path, manifest: dict) -> SourceIndex:
                 continue
             js.append({"key": name, "path": name, "ext": ext, "text": txt, "offset": 0})
         elif ext in {".html", ".htm", ".vue"}:
-            html = _Markup()
+            html = _Markup(vue_setup=ext==".vue" and len(re.findall(r"(?is)<script\b[^>]*\bsetup(?:\s|>)",txt))==1)
             try:
                 html.feed(txt)
             except (ValueError, RecursionError):
@@ -675,17 +438,29 @@ def build_source_index(root: Path, manifest: dict) -> SourceIndex:
     symbols: dict[str, Symbol] = {}
     imports_by_file: dict[str, list[dict]] = defaultdict(list)
     express_metadata: dict[str, dict] = {}
+    js_binding_metadata: dict[str, dict] = {}
+    action_metadata: list[tuple[str, dict]] = []
+    html_actions: list[tuple[str, int, str, str, str]] = []
     call_budget = MAX_CALLS
     for path, language, record in records:
         parse_bad = any("syntax" in str(w).lower() for w in record.get("warnings", []))
         for warning in record.get("warnings", []):
             warnings.append(path + ": " + str(warning))
         imports_by_file[path].extend(record.get("imports", []))
+        if not parse_bad:
+            action_metadata.extend((path, action) for action in record.get("actions", []))
+        js_meta=record.get("js_bindings")
+        if not parse_bad and path not in markup and isinstance(js_meta,dict):
+            js_binding_metadata[path]=js_meta
         meta = record.get("express")
         if not parse_bad and path not in markup and meta and any(meta.get(k) for k in ("containers", "imports", "exports")):
             express_metadata[path] = meta
-            imports_by_file[path].extend({**binding, "imported": "*" if binding["imported"] == "cjs" else binding["imported"]}
-                                         for binding in meta["imports"])
+            imports_by_file[path].extend(dict(binding) for binding in meta["imports"])
+            for exported in meta["exports"]:
+                matches=[row for row in record.get("symbols",[]) if row.get("name")==exported["local"] and
+                         row.get("parent")=="<module>"]
+                if len(matches)==1:
+                    matches[0].setdefault("exported",[]).append(exported["exported"])
         for row in record.get("symbols", []):
             if len(symbols) >= MAX_SYMBOLS:
                 warnings.append("源码索引符号预算超限。")
@@ -713,12 +488,22 @@ def build_source_index(root: Path, manifest: dict) -> SourceIndex:
                     global_scripts.add(matches[0])
         for path in global_scripts:
             script_peers[path].update(global_scripts - {path})
+        # Simple Vue script-setup bindings name a top-level function in the
+        # same SFC. Options API, dynamic components and expressions remain unknown.
+        for target,fn,event_line,event in html.vue_handlers[:200]:
+            matches=[s for s in symbols.values() if s.path==page and s.symbol==fn and s.parent=="<module>" and s.parse_quality=="static"]
+            if len(matches)==1:
+                matches[0].targets.add(target);matches[0].dom_targets_raw.add(target)
+                html_actions.append((page,event_line,target,event,matches[0].ref_id))
+            else:warnings.append("Vue 模板事件处理符号未唯一绑定："+page)
         # A simple explicit inline handler names the target binding; do not parse/evaluate arbitrary expressions.
-        for target, fn, _line in html.handlers:
+        for target, fn, event_line, event in html.handlers:
             matches = [s for s in symbols.values() if s.path in global_scripts and s.symbol == fn]
             if len(matches) == 1:
                 matches[0].targets.add(target)
                 matches[0].dom_targets_raw.add(target)
+                if event in {"click","submit","change","input"}:
+                    html_actions.append((page,event_line,target,event,matches[0].ref_id))
             elif matches:
                 warnings.append("HTML 事件处理符号绑定存在歧义：" + page)
 
@@ -730,10 +515,106 @@ def build_source_index(root: Path, manifest: dict) -> SourceIndex:
             all_targets.update(aliases.get(target, set()))
         symbol.targets = all_targets
 
+    def js_import_paths(path,name):
+        parts=name.split(".")
+        out=[]
+        for binding in imports_by_file[path]:
+            if binding.get("python") or binding.get("local")!=parts[0]:
+                continue
+            modules=_module_candidates(path,binding["spec"],False,set(by_path))
+            if len(modules)!=1:
+                continue
+            exported=binding["imported"]
+            if len(parts)>1:
+                if exported not in {"*","cjs"}:continue
+                exported=".".join(parts[1:])
+            out.append((modules[0],exported))
+        return list(dict.fromkeys(out))
+
+    def js_export_targets(path,name,kind,trail=()):
+        key=(path,name,kind)
+        if len(trail)>=8 or key in trail:return []
+        trail=trail+(key,)
+        meta=js_binding_metadata.get(path,{})
+        if kind=="class":
+            found=[(path,c["name"]) for c in meta.get("classes",[]) if name in c["exported"]]
+        else:
+            found=[r.ref_id for r in by_path[path] if name in r.exported and r.parse_quality=="static"]
+        for row in meta.get("reexports",[]):
+            if row["exported"]!=name:continue
+            modules=_module_candidates(path,row["spec"],False,set(by_path))
+            if len(modules)==1:
+                found.extend(js_export_targets(modules[0],row["imported"],kind,trail))
+        for row in meta.get("local_exports",[]):
+            if row["as"]==name:
+                found.extend(js_local_targets(path,row["local"],kind,trail))
+        return list(dict.fromkeys(found))
+
+    def js_local_targets(path,name,kind,trail=()):
+        key=(path,name,"local_"+kind)
+        if len(trail)>=8 or key in trail:return []
+        trail=trail+(key,)
+        meta=js_binding_metadata.get(path,{})
+        if kind=="class":
+            found=[(path,c["name"]) for c in meta.get("classes",[]) if c["name"]==name]
+        else:
+            found=[r.ref_id for r in by_path[path] if r.symbol==name and r.parse_quality=="static"]
+        for alias in meta.get("aliases",[]):
+            if alias["local"]==name:
+                found.extend(js_local_targets(path,alias["alias"],kind,trail))
+        for dest,exported in js_import_paths(path,name):
+            found.extend(js_export_targets(dest,exported,kind,trail))
+        return list(dict.fromkeys(found))
+
+    def js_instance(path,name,trail=()):
+        key=(path,name)
+        if len(trail)>=8 or key in trail:return []
+        meta=js_binding_metadata.get(path,{})
+        found=[]
+        for row in meta.get("instances",[]):
+            if row["local"]==name:
+                found.extend(js_local_targets(path,row["ctor"],"class"))
+        for alias in meta.get("aliases",[]):
+            if alias["local"]==name:
+                found.extend(js_instance(path,alias["alias"],trail+(key,)))
+        return list(dict.fromkeys(found))
+
     def resolve(caller: Symbol, name: str) -> tuple[Symbol | None, str]:
         if not isinstance(name, str):
             return None, "direct_call"
         parts = name.split(".")
+        if caller.language in {"javascript","typescript"}:
+            # The same module variable can still be used by another function
+            # when a single unrelated function shadows it with a parameter.
+            # Scope-local declaration/parameter wins; do not guess a global.
+            scoped=set(caller.syntax_hints.get("local_names",[]))
+            if caller.syntax_hints.get("scope_unknown") is True:return None,"unresolved"
+            if parts[0] in scoped and parts[0]!="this":
+                nested=[r for r in by_path[caller.path] if len(parts)==1 and r.parent==caller.symbol and
+                        r.local_name==name and r.parse_quality=="static"]
+                if len(nested)==1:return nested[0],"direct_call"
+                return None,"ambiguous" if len(nested)>1 else "unresolved"
+            meta=js_binding_metadata.get(caller.path,{})
+            classes=[]
+            if len(parts)==2 and parts[0]!="this":
+                classes=js_instance(caller.path,parts[0])
+                if not classes:classes=js_local_targets(caller.path,parts[0],"class")
+            elif len(parts)==3 and parts[0]=="this":
+                cname=caller.symbol.split(".")[0]
+                for f in meta.get("class_fields",[]):
+                    if f["class_name"]==cname and f["field"]==parts[1]:
+                        classes.extend(js_local_targets(caller.path,f["ctor"],"class"))
+                classes=list(dict.fromkeys(classes))
+            if classes:
+                matches=[r for path,cls in classes for r in by_path[path] if r.symbol==cls+"."+parts[-1] and r.parse_quality=="static"]
+                if len(classes)==1 and len(matches)==1:return matches[0],"constructed_receiver_call"
+                return None,"ambiguous" if matches or len(classes)>1 else "unresolved"
+            if any(a["local"]==name for a in meta.get("aliases",[])) or js_import_paths(caller.path,name):
+                refs=js_local_targets(caller.path,name,"function")
+                if len(refs)==1:return symbols[refs[0]],"import_alias_call"
+                # Do not fall through to another same-named symbol when an
+                # explicit import/alias could not be uniquely resolved.
+                return None,"ambiguous" if refs else "unresolved_import"
         candidates: list[Symbol] = []
         same = by_path[caller.path]
         if len(parts) == 2 and parts[0] in {"this", "self", "cls"}:
@@ -753,7 +634,7 @@ def build_source_index(root: Path, manifest: dict) -> SourceIndex:
                 if len(modules) != 1:
                     continue
                 imported = binding["imported"]
-                if imported == "*" and len(parts) > 1:
+                if imported in {"*","cjs"} and len(parts) > 1:
                     imported = ".".join(parts[1:])
                 elif len(parts) > 1:
                     continue
@@ -789,12 +670,14 @@ def build_source_index(root: Path, manifest: dict) -> SourceIndex:
             edges.append({"edge_id": stable_id("edge", project_id, revision, *key_edge),
                           "from_ref_id": caller.ref_id, "to_ref_id": callee.ref_id,
                           "from_symbol": caller.symbol, "to_symbol": callee.symbol,
-                          "relation": relation, "basis": "static", "path": caller.path, "line": call.get("line")})
+                          "relation": relation, "basis": "static", "path": caller.path, "line": call.get("line"),"call_name":call.get("name")})
     module_edges = []
     module_seen = set()
-    for path, bindings in imports_by_file.items():
+    for path in sorted(set(imports_by_file)|set(js_binding_metadata)):
+        bindings=imports_by_file[path]
         from_modules = [s for s in by_path[path] if s.symbol == "<module>" and s.parse_quality == "static"]
-        for item in bindings:
+        for item in [*bindings,*[{"spec":r["spec"],"line":r["line"]} for r in
+                     js_binding_metadata.get(path,{}).get("reexports",[])]]:
             line = item.get("line")
             if type(line) is not int:
                 continue
@@ -819,9 +702,57 @@ def build_source_index(root: Path, manifest: dict) -> SourceIndex:
                 break
         if len(module_edges) >= 2000:
             break
+    # Event registration and handler execution are different things. Keep
+    # registration sites, handler references and DOM targets explicitly separate.
+    action_bindings = []
+    verified_hashes={path: expected for path, expected, _size in fingerprint}
+    seen_actions = set()
+    def add_action(path, line, target, event, handler, owner=None):
+        if handler is None or handler.parse_quality != "static" or type(line) is not int or not 1 <= line <= len(texts[path].splitlines()):
+            return
+        if owner is not None and not owner.start_line <= line <= owner.end_line:
+            return
+        targets = aliases.get(target,set()) | {target}
+        for item in sorted(targets):
+            key = path, line, item, event, handler.ref_id
+            if key in seen_actions:
+                continue
+            seen_actions.add(key)
+            action_bindings.append({"binding_id":stable_id("action_binding",project_id,revision,*key),
+                "target":item,"event":event,"handler_ref_id":handler.ref_id,
+                "declaration_path":path,"declaration_line":line,"declaration_ref_id":owner.ref_id if owner else None,
+                "declaration_file_sha256":verified_hashes.get(path),"handler_snippet_hash":handler.snippet_hash,
+                "basis":"static_event_registration","candidate_only":True})
+            if len(action_bindings)>=1600:
+                break
+    for path, action in action_metadata:
+        if len(action_bindings)>=1600:
+            warnings.append("DOM 操作绑定达到预算。");break
+        line = action.get("line")
+        if type(line) is not int:
+            continue
+        owners = [r for r in by_path[path] if r.symbol==action.get("owner") and
+                  r.start_line<=line<=r.end_line and r.parse_quality=="static"]
+        if len(owners)!=1:
+            continue
+        owner=owners[0]
+        if "handler" in action:
+            handler, why = resolve(owner,action["handler"])
+            candidates = [handler] if handler else []
+        else:
+            candidates = [r for r in by_path[path] if r.parent==owner.symbol and
+                          r.start_line==action.get("handler_start") and r.end_line==action.get("handler_end")]
+        if len(candidates)==1:
+            add_action(path,line,action["target"],action["event"],candidates[0],owner)
+        else:
+            warnings.append("事件处理函数的静态目标未知或有歧义。")
+    for path, line, target, event, ref_id in html_actions:
+        if len(action_bindings)>=1600:
+            warnings.append("DOM 操作绑定达到预算。");break
+        add_action(path,line,target,event,symbols.get(ref_id))
     result = SourceIndex(project_id, revision, binding, texts, symbols, edges, list(dict.fromkeys(warnings)),
                          dict(aliases), not warnings, module_edges, express_metadata,
-                         {path: expected for path, expected, _size in fingerprint})
+                         {path: expected for path, expected, _size in fingerprint}, action_bindings)
     with _CACHE_LOCK:
         _CACHE[key] = result
         _CACHE.move_to_end(key)

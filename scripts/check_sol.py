@@ -31,7 +31,7 @@ async def check(full=False):
             items = result.output[field]
             if not items:
                 raise sol.GatewayError("合法响应但没有有效条目。")
-            print(f"{sol.MODEL} {task} schema + references OK ({result.inference_ms} ms)")
+            print(f"{sol.MODEL} {task} schema + references OK (CLI roundtrip {result.inference_ms} ms; actual external inference time unknown)")
             if full:
                 print(sol.la.canonical(result.output))
         except (sol.GatewayError, OSError) as exc:
@@ -64,5 +64,11 @@ if __name__ == "__main__":
     options=parser.add_mutually_exclusive_group()
     options.add_argument("--status",action="store_true",help="check guarded CLI arguments and existing login status; no model call")
     options.add_argument("--all",action="store_true",help="explicit live synthetic checks for T1–T5")
+    options.add_argument("--preview",action="store_true",help="show exact synthetic dispatch payloads without calling any model")
     args=parser.parse_args()
+    if args.preview:
+        print(json.dumps({"model":sol.MODEL,"model_called":False,"synthetic_only":True,
+                          "requests":[{"task":task,"prompt":sol.prepare_payload(task,data)[0]}
+                                      for task,(data,_) in examples().items()]},ensure_ascii=False,indent=2))
+        raise SystemExit(0)
     raise SystemExit(0 if asyncio.run(check_status() if args.status else check(args.all)) else 1)

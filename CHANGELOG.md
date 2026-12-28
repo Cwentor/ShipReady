@@ -1,5 +1,26 @@
 # Changelog
 
+## V6.2 interview usability candidate (not a formal release)
+- Isolated offline demonstration auto-creates a synthetic guest session without requiring credentials; personal login remains protected.
+- Local requirements document extraction with immutable references, deterministic functional points, and bounded UI draft generation.
+- Explicit human approval in personal mode; fixed synthetic-only gold verification and real Playwright execution in demo mode.
+- Separate generation accuracy, requirements coverage, and measured execution results.
+
+
+## V6.1 usability candidate (not a formal release)
+- A simpler Chinese project review workflow; advanced evidence remains available.
+- Bounded binary project import, local filtering of dependency/build/cache/database paths and nested source archives.
+- Local project overview and static review without a required function name; hypotheses remain distinct from observed results.
+- Default SOL discovery when available; local deterministic fallback and explicit consent for each cloud request.
+- No automatic target execution, source changes or historical data migration; existing model profiles remain supported.
+
+
+## V6 candidate (not a release)
+- Local owner account enrollment, CSRF/browser session protection and independent offline synthetic demo; no plaintext passwords stored by the workbench.
+- Automatic bounded feature inventory and scoped static asynchronous-risk review, clearly separated from observed evidence.
+- Project-scoped model channel policy and append-only local human judgments; no model or source mutation by default.
+- Fix Windows source parser transport by using a fixed trusted script instead of an oversized command line.
+
 ## 1.0.0
 - Make measured failures easier to review in the workbench, with their expected and observed results, original browser evidence, and screenshot inspection.
 - Keep troubleshooting rooted in local case results and evidence. Optional live-model priority and category labels remain advisory and separate.

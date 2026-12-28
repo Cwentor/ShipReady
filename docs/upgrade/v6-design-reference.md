@@ -1,0 +1,5 @@
+# V6 design reference (project-local, documentation only)
+
+Read and installed community design documentation from https://github.com/SudewaJay/apple-design-skill at commit `57bfab7daf8766a9a45cfc405790e749c71eda30`, into `.agents/skills/apple-design/`. The upstream MIT license (Copyright 2026 Sudewa) is included next to the skill. The license covers the repository's original text; Apple trademarks, HIG and SF fonts remain their owners' rights. No external scripts, installers, Figma actions, fonts, or runtime dependencies were executed or embedded. Existing same-name project skills must not be overwritten.
+
+ShipReady adopts content-first desktop hierarchy, semantic light/dark tokens, a small translucent navigation chrome, opaque source/evidence panels, readable Chinese system-font fallback, labeled statuses, explicit confirmation for unsafe/unsaved actions, visible keyboard focus, responsive layout and reduced motion. The supplied demo HTML is only an interaction/design reference, not a product data provider, authentication service, or observed screenshot.

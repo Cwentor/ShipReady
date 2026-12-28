@@ -75,18 +75,43 @@ export class ApiError extends Error {
   }
 }
 
+// Session material is deliberately memory-only. Every protected mutation stays
+// on the workbench origin and binds the current server-issued CSRF token.
+let csrfToken: string | undefined
+let sessionGeneration=0
+let protectedSession=false
+export const AUTH_LOST_EVENT='shipready:auth-lost'
+export function configureApiSession(token: string|undefined, protectedMode:boolean) {
+  csrfToken=token;protectedSession=protectedMode;++sessionGeneration
+}
 export async function api<T>(url: string, init?: RequestInit): Promise<T> {
+  const generation=sessionGeneration
+  const target=new URL(url,window.location.origin)
+  if(target.origin!==window.location.origin||!target.pathname.startsWith('/api/'))throw new Error('请求不属于当前 ShipReady 工作台。')
+  const headers=new Headers(init?.headers)
+  headers.set('Accept','application/json')
+  headers.delete('X-ShipReady-CSRF')
+  const mutation=!['GET','HEAD','OPTIONS'].includes((init?.method||'GET').toUpperCase())
+  if(mutation&&csrfToken)headers.set('X-ShipReady-CSRF',csrfToken)
   let res: Response
   try {
-    res = await fetch(url, { ...init, signal: init?.signal ?? AbortSignal.timeout(9000), headers: { 'Accept': 'application/json', ...init?.headers } })
+    res = await fetch(target.pathname+target.search, { ...init, credentials:'same-origin', redirect:'error', cache:'no-store',
+      signal: init?.signal ?? AbortSignal.timeout(9000), headers })
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') throw e
     throw new Error('无法连接验收服务，请确认后端已启动。')
+  }
+  if(generation!==sessionGeneration)throw new DOMException('工作台会话已切换。','AbortError')
+  if(res.status===401&&protectedSession&&!target.pathname.startsWith('/api/v6/auth/')){
+    configureApiSession(undefined,false)
+    window.dispatchEvent(new Event(AUTH_LOST_EVENT))
+    throw new ApiError('会话已失效，请重新登录。',401)
   }
   let value: unknown
   try { value = await res.json() } catch {
     throw new Error(res.ok ? '服务没有返回有效的 JSON。' : '服务未就绪（HTTP ' + res.status + '）。')
   }
+  if(generation!==sessionGeneration)throw new DOMException('工作台会话已切换。','AbortError')
   if (!res.ok) {
     const body = value as { detail?: unknown; message?: unknown } | null
     const reason = body?.detail ?? body?.message
@@ -95,7 +120,8 @@ export async function api<T>(url: string, init?: RequestInit): Promise<T> {
       const field = Array.isArray(item.loc) ? item.loc.filter((part: unknown) => part !== 'body').join('.') : ''
       return [field ? field + '：' + item.msg : item.msg]
     }).slice(0, 3).join('；') : ''
-    throw new ApiError(typeof reason === 'string' ? reason : validation || '请求未成功（HTTP ' + res.status + '）。', res.status)
+    const nested=reason&&typeof reason==='object'&&!Array.isArray(reason)&&typeof (reason as {detail?:unknown}).detail==='string'?(reason as {detail:string}).detail:''
+    throw new ApiError(typeof reason === 'string' ? reason : nested || validation || '请求未成功（HTTP ' + res.status + '）。', res.status)
   }
   return value as T
 }

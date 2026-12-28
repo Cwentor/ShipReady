@@ -40,7 +40,7 @@ _ACTIONS = {
 }
 _CONSOLE_LEVELS = {"log", "debug", "info", "error", "warning", "warn", "assert", "trace", "dir", "count", "timeEnd", "table", "other"}
 _LINK_KINDS = {"http_route_candidate", "http_request_literal_candidate", "dom_binding_candidate"}
-_MATCH_FIELDS = ("case_id", "case_version", "request_id", "step_id", "source", "method", "path", "evidence_id")
+_MATCH_FIELDS = ("case_id", "case_version", "request_id", "step_id", "source", "method", "path", "evidence_id", "page_id", "operation_id")
 _EMPTY_LIMIT = "没有可核验的运行时追踪；不重建旧记录或假设未记录的事件。"
 _ORDER_LIMIT = "事件关联只说明已观察的身份或时间顺序，不证明状态覆盖、请求触发原因、后端实际执行或缺陷因果。"
 _SPAN_LIMIT = "后端片段是获准服务的自报，不是独立的数据库、函数或源码覆盖证明；自报偏移不与客户端时钟混用。"
@@ -140,6 +140,15 @@ def _same_case(left, right):
     return all(left.get(k) == right.get(k) for k in ("case_id", "case_version", "evidence_id"))
 
 
+def _page_compatible(left,right):
+    a,b=left.get("page_id"),right.get("page_id")
+    return a is None or b is None or a==b
+
+
+def _page_match(left,right):
+    return "same_page" if left.get("page_id") is not None and left.get("page_id")==right.get("page_id") else "unknown"
+
+
 def _verifies_order_relation(rel, by_id):
     """Check relation IDs and order against stored events again."""
     if rel.get("kind") not in _ORDER_KINDS:
@@ -164,6 +173,7 @@ def _verifies_order_relation(rel, by_id):
     later_response = by_id.get(rel.get("later_response_event_id"), {})
     if (later.get("kind") not in _STARTS or later_response.get("kind") != response["kind"]
             or not _same_case(later, start) or not later.get("request_id") or later["request_id"] == start["request_id"]
+            or not _page_compatible(later,start)
             or any(later.get(k) != later_response.get(k) for k in _MATCH_FIELDS)
             or start.get("method") != later.get("method") or start.get("path") != later.get("path")
             or start.get("path") in {None, "[outside-scope]", "[path-withheld]"}
@@ -321,7 +331,7 @@ def _project_event(event, proof=None):
     row["clock"] = "service_reported_offsets" if service else "client_monotonic_receipt"
     if not service:
         row["elapsed_ms"] = event["elapsed_ms"]
-    for key in ("step_id", "request_id", "active_step_id", "assertion_id"):
+    for key in ("step_id", "request_id", "active_step_id", "assertion_id", "page_id", "operation_id"):
         if _identifier(event.get(key)):
             row[key] = event[key]
     if _member(event.get("source"), {"browser", "api_step"}):
@@ -433,7 +443,7 @@ def runtime_timeline(run_id: str, case_id: str | None = None, limit: int = 350) 
         if event["kind"] != "dom_read":
             continue
         later = [x for x in by_assertion[k]
-                 if x["seq"] > event["seq"] and _same_case(event, x)
+                 if x["seq"] > event["seq"] and _same_case(event, x) and _page_compatible(event,x)
                  and (event.get("status") == x.get("status")
                       or (event.get("status") is None and x.get("status") == "OBSERVED"))
                  and event.get("observation_ids") == [event.get("assertion_id")]]
@@ -453,9 +463,18 @@ def runtime_timeline(run_id: str, case_id: str | None = None, limit: int = 350) 
         if event["kind"] not in _STARTS or not event.get("step_id"):
             continue
         candidates = by_step[(event["case_id"], event["step_id"])]
-        if len(candidates) == 1 and candidates[0]["seq"] < event["seq"] and _same_case(candidates[0], event):
+        if len(candidates) == 1 and candidates[0]["seq"] < event["seq"] and _same_case(candidates[0], event) and _page_compatible(candidates[0],event):
             relate("request_observed_in_step_context", "client_observed", [candidates[0], event],
-                   step_association="explicit_api_step" if event.get("source") == "api_step" else "observed_context")
+                   step_association="explicit_api_step" if event.get("source") == "api_step" else "observed_context",
+                   page_match=_page_match(candidates[0],event))
+
+    operation_starts={e.get("operation_id"):e for e in events if e["kind"]=="operation_start"}
+    for event in events:
+        op=event.get("operation_id");start=operation_starts.get(op)
+        if (op and start and event["kind"]!="operation_start" and start["seq"]<event["seq"]
+                and _same_case(start,event) and event["kind"] not in _BACKEND):
+            relate("controller_operation_membership", "client_observed", [start,event], operation_id=op,
+                   business_result_confirmed=False)
 
     for rel in links.get("runtime_relations", []):
         if not isinstance(rel, dict):
@@ -468,7 +487,7 @@ def runtime_timeline(run_id: str, case_id: str | None = None, limit: int = 350) 
         for fid in rel.get("following_failed_assertion_event_ids", [])[:3]:
             fail = by_id.get(fid, {})
             proof = observations.get(fid)
-            if proof is None or fail.get("status") != "FAIL" or not _same_case(response, fail) or response["seq"] >= fail["seq"]:
+            if proof is None or fail.get("status") != "FAIL" or not _same_case(response, fail) or response["seq"] >= fail["seq"] or not _page_compatible(response,fail):
                 continue
             active = response.get("active_step_id")
             if active is not None and active != fail.get("step_id"):
@@ -476,12 +495,12 @@ def runtime_timeline(run_id: str, case_id: str | None = None, limit: int = 350) 
             # A late response during screenshot IO can precede the seal while
             # following the actual DOM read. Only label read order when seen.
             k = (fail["case_id"], fail.get("assertion_id"), fail.get("step_id"))
-            reads = [e for e in dom_before[k] if e["event_id"] in dom_proofs and _same_case(e, fail)
+            reads = [e for e in dom_before[k] if e["event_id"] in dom_proofs and _same_case(e, fail) and _page_compatible(e,fail) and _page_compatible(e,response)
                      and dom_proofs[e["event_id"]] == proof and e["seq"] < fail["seq"]]
             if len(reads) == 1 and active is not None and response["seq"] < reads[0]["seq"]:
-                relate("response_before_dom_read", "client_observed", [response, reads[0], fail], proof["evidence_ids"])
+                relate("response_before_dom_read", "client_observed", [response, reads[0], fail], proof["evidence_ids"],page_match=_page_match(response,reads[0]))
             else:
-                relate("response_before_assertion_seal", "client_observed", [response, fail], proof["evidence_ids"])
+                relate("response_before_assertion_seal", "client_observed", [response, fail], proof["evidence_ids"],page_match=_page_match(response,fail))
 
     event_ids = {e["event_id"] for e in events}
     usable_proof = set(docs) | {eid for proof in observations.values() for eid in proof["evidence_ids"]}
@@ -534,3 +553,253 @@ def runtime_timeline(run_id: str, case_id: str | None = None, limit: int = 350) 
             "limitations": limitations, "missing_case_ids": missing, "truncated": capture_truncated or display_truncated,
             "coverage_confirmed": False, "causality_confirmed": False, "backend_execution": "unknown",
             "metadata_only": True}
+
+
+def get_observations(run_id: str, case_id: str | None = None, limit: int = 1000) -> dict:
+    """Observation/v1 read-only adapter; no new network or model work."""
+    from .observation_view import get_observations as read
+    return read(run_id,case_id,limit)
+
+
+def get_operation_observations_view(manifest, *, owner_runtime=None, client_registry=None,
+                                    readback_registry=None, phase_refs=None) -> dict:
+    """Internal V4 owner-operation evidence view after exact reference replay.
+
+    Registry objects and the frozen manifest are supplied by the local
+    controller; nothing in the normal trace route enables a target action.
+    """
+    from .observation_view import get_operation_observations_view as read
+    return read(manifest,owner_runtime=owner_runtime,client_registry=client_registry,
+                readback_registry=readback_registry,phase_refs=phase_refs)
+
+
+# Product-facing, read-only problem facts. No model, target action, source
+# inference or cross-run joins. This deliberately does not replace the ledger.
+PROBLEM_FACTS_SCHEMA = "shipready.problem-facts/v1"
+_PROBLEM_TERMINAL = {"PASS","FAIL","PARTIAL","BLOCKED","UNVERIFIED","CANCELLED"}
+_PROBLEM_LIMIT = 160
+
+
+def _card_scope(run, case_id, case_version, assertion_id):
+    return {"project_id":run["project_id"],"revision":run["revision"],"run_id":run["run_id"],
+            "case_id":case_id,"case_version":case_version,"assertion_id":assertion_id}
+
+
+def _problem_id(scope):
+    from .oracle_manifest import digest
+    return "problem_"+digest(scope)
+
+
+def _proof_fact(run, event, proof, meta):
+    ids = [event["evidence_id"], *proof["evidence_ids"]]
+    details = _project_event(event,proof)
+    details.update(verification_status="VERIFIED_OBSERVATION",
+                   evidence_refs=[{"evidence_id":eid,"evidence_digest":meta[eid]["sha256"],
+                                   "kind":meta[eid]["kind"]} for eid in ids])
+    return details
+
+
+def _approved_problem(entries, obs, trace_eid, ids, meta, run):
+    """Accept actual approved ledger entries only; replay exact refs again.
+    Mixed or conflicting rule entries cannot lend a verdict to this card.
+    """
+    selected=[e for e in entries if e.get("case_id")==obs["case_id"] and
+              e.get("case_version")==obs["case_version"] and e.get("assertion_id")==obs["assertion_id"]]
+    valid=[]
+    for e in selected:
+        if (not same_scope(e,run) or e.get("assertion_status")!="FAIL" or
+                e.get("evidence_status")!="COMPLETE" or e.get("execution_status")!="EXECUTED" or
+                e.get("reason_code")!="VERIFIED_MEASURED_ASSERTION"):
+            continue
+        refs=e.get("observation_refs",[])
+        if not refs or not set(ids)<={r.get("evidence_id") for r in refs}:
+            continue
+        try:
+            for r in refs:
+                m=meta[r["evidence_id"]]
+                if (not same_scope(r,run) or r["case_id"]!=obs["case_id"] or
+                    r["case_version"]!=obs["case_version"] or r["evidence_digest"]!=m["sha256"] or
+                    r["trace_evidence_id"]!=trace_eid or r["trace_evidence_digest"]!=meta[trace_eid]["sha256"]):
+                    raise ValueError
+                doc=json.loads(_verified_bytes(run["run_id"],m,_MAX_OBSERVATION_BYTES)) if m["kind"]!="screenshot" else None
+                if doc is not None and (doc.get("case_version")!=obs["case_version"] or
+                        doc.get("case_id")!=obs["case_id"] or doc.get("assertion_id")!=r["assertion_id"]):
+                    raise ValueError
+                if doc is None:_verified_bytes(run["run_id"],m,_MAX_OBSERVATION_BYTES)
+            valid.append({k:e.get(k) for k in ("requirement_id","requirement_version","rule_digest","manifest_digest","comparator_id",
+                                             "target_digest","projection_id")})
+        except (HTTPException,OSError,ValueError,KeyError,TypeError,RecursionError):
+            continue
+    return valid
+
+
+def _measured_values(obs):
+    from .verdict_ledger import _replayable, _compare
+    from .v2_execution import redact
+    expected,actual=obs.get("expected"),obs.get("actual")
+    if not _replayable(expected) or not _replayable(actual):
+        return None
+    # Reapply the normal redaction guard; if it would modify a value, withhold
+    # the comparison instead of replacing both sides with an invented value.
+    if redact(expected)!=expected or redact(actual)!=actual:
+        return None
+    matched=_compare(obs)
+    if type(matched) is not bool or ("PASS" if matched else "FAIL")!=obs.get("status"):
+        return None
+    out={"expected":expected,"actual":actual}
+    if type(expected) is int and type(actual) is int:
+        out["difference"]=actual-expected
+        if obs["kind"]=="money_cents":
+            out["difference_cents"]=out["difference"]
+    return out
+
+
+def _context_facts(run, events, proofs, meta, case, version, trace_eid, until):
+    """Exact same-case trace only; no inference that a request caused a read.
+    Never return arbitrary response bodies or action input values.
+    """
+    rows=[]
+    context=[e for e in events if (e["case_id"],e["case_version"],e["evidence_id"])==(case,version,trace_eid)
+             and e["seq"]<=until]
+    for e in context:
+        proof=proofs.get(e["event_id"])
+        if e["kind"] in {"step_end","assertion"} and proof:
+            fact=_proof_fact(run,e,proof,meta)
+            if e["kind"]=="step_end":
+                # Reproduction: action + already-approved locator only. No
+                # fill values/credentials or request payloads.
+                notes=meta[proof["observation_id"]]
+                doc=json.loads(_verified_bytes(run["run_id"],notes,_MAX_OBSERVATION_BYTES))
+                from .v2_execution import redact
+                fact["target"]=redact(doc.get("target"))
+            elif e.get("value_available") is True:
+                fact["value"]=e["value"]
+            rows.append(fact)
+        elif e["kind"] in _STARTS|_RESPONSES|{"request_finished","request_failed","api_failed","api_finished","page_error","dom_read","console"}:
+            if e["kind"]=="dom_read":
+                # A DOM event alone is an observed read; don't treat as a
+                # verified assertion unless matched to its later seal.
+                matching=[p for p in context if p["kind"] in {"assertion","step_end"} and
+                          p.get("assertion_id")==e.get("assertion_id") and
+                          p.get("step_id")==e.get("step_id") and p["seq"]>e["seq"] and
+                          p.get("page_id")==e.get("page_id") and p.get("operation_id")==e.get("operation_id") and
+                          p["event_id"] in proofs]
+                if len(matching)!=1:continue
+                proof=proofs[matching[0]["event_id"]]
+            fact=_project_event(e,proof)
+            fact.update(verification_status="VERIFIED_OBSERVATION",
+                        evidence_refs=[{"evidence_id":eid,"evidence_digest":meta[eid]["sha256"],"kind":meta[eid]["kind"]}
+                                       for eid in fact["evidence_ids"]])
+            if e.get("path") not in (None,"[outside-scope]","[path-withheld]"):
+                fact["path"]=e["path"]
+            for field in ("query","response_fields"):
+                if e.get(field):fact[field]=e[field]
+            if e["kind"]=="dom_read" and e.get("value_available") is True:fact["value"]=e["value"]
+            if _http_status(e.get("status")) is not None:fact["status_code"]=e["status"]
+            rows.append(fact)
+    # Retain a clearly marked bounded prefix and last observations. Never
+    # claim absence if the original trace or this view was truncated.
+    return (rows if len(rows)<=80 else rows[:40]+rows[-40:]),len(rows)>80
+
+
+def build_problem_facts(run_id: str) -> dict:
+    """Internal problem-card input derived from one persisted run.
+
+    A user need not import a document to see an actual failed request,
+    exception, or mismatched declared assertion. Such findings are objective
+    observations (UNKNOWN business verdict), not fabricated approved failures.
+    """
+    from .v2_runs import get_run,get_trace
+    run=get_run(run_id)
+    out={"schema":PROBLEM_FACTS_SCHEMA,"project_id":run["project_id"],"revision":run["revision"],"run_id":run["run_id"],
+         "status":"UNKNOWN","problems":[],"observed_facts":[],"limitations":[_ORDER_LIMIT],
+         "source_binding":run.get("source_binding","unverified"),"model_used":False,"causality_confirmed":False}
+    if run["status"] not in _PROBLEM_TERMINAL:
+        out["limitations"].append("运行尚未结束；不提前签发问题。")
+        return out
+    if "owner_operation_manifest" in run:
+        from .v2_owner_runs import owner_operation_problem_facts
+        return owner_operation_problem_facts(run,out)
+
+    events,docs,rejected=verified_trace_view(run,get_trace(run_id))
+    meta=_evidence_index(run)
+    proofs=_observations(run,events)
+    obs_index=defaultdict(list)
+    for obs in run.get("observations",[]):
+        obs_index[(obs.get("case_id"),obs.get("case_version"),obs.get("assertion_id"))].append(obs)
+    entries=run.get("verdict_ledger",{}).get("entries",[])
+    missing=bool(rejected or not docs or any(d.get("truncated") for d in docs.values()))
+    if missing:out["limitations"].append("本轮有缺失、损坏或截断的追踪；未记录部分保持未知。")
+    if len(docs)!=len(run.get("planned_cases",[])):missing=True
+    technical_seen=set()
+    for event in events:
+        if event["kind"] in _BACKEND:continue
+        aid=event.get("assertion_id")
+        scope=_card_scope(run,event["case_id"],event["case_version"],aid)
+        obs=obs_index[(event["case_id"],event["case_version"],aid)]
+        proof=proofs.get(event["event_id"])
+        if event["kind"]=="assertion" and event.get("status") in {"PASS","FAIL"} and not proof:missing=True
+        if event["kind"]=="assertion" and proof and len(obs)==1 and event.get("status") in {"PASS","FAIL"}:
+            observed=obs[0]; measured=_measured_values(observed)
+            if measured is None or "value_available" not in event:continue
+            # _observations already checks exact observation/screenshot bytes.
+            # Verify the note's observed HTTP status independently, not a
+            # response from an unrelated asynchronous request.
+            try:note=json.loads(_verified_bytes(run_id,meta[proof["observation_id"]],_MAX_OBSERVATION_BYTES))
+            except (HTTPException,OSError,ValueError,KeyError,TypeError,RecursionError):
+                missing=True
+                continue
+            fact={**scope,**_proof_fact(run,event,proof,meta),**measured,
+                  "assertion_kind":observed["kind"],"recorded_status":observed["status"],
+                  "status":"UNKNOWN","independent_readback":False,
+                  "verification_status":"VERIFIED_OBSERVATION"}
+            from .v2_execution import redact
+            fact["target"]=redact(observed.get("target"))
+            code=_http_status(note.get("observed",{}).get("status_code"))
+            if code is not None:fact["status_code"]=code
+            approved=_approved_problem(entries,observed,event["evidence_id"],proof["evidence_ids"],meta,run)
+            if approved:fact.update(status="FAIL",verification_status="VERIFIED_FAILURE",rule_refs=approved)
+            if len(out["observed_facts"])<_PROBLEM_LIMIT:out["observed_facts"].append(fact)
+            if observed["status"]!="FAIL":continue
+            limitation=["只对本轮这一断言及已记录的对象/状态成立；未证明因果、源码执行或数据库持久化。"]
+            if not approved:limitation.append("独立业务预期未精确核验；仅为实际值与声明预期不一致。")
+            try:related,cut=_context_facts(run,events,proofs,meta,event["case_id"],event["case_version"],event["evidence_id"], event["seq"])
+            except (HTTPException,OSError,ValueError,KeyError,TypeError,RecursionError):
+                related,cut=[],True
+            if cut or docs[event["evidence_id"]]["truncated"]:limitation.append("相关事件展示或采集截断。")
+            out["problems"].append({**fact,"problem_id":_problem_id(scope),"kind":"ASSERTION_MISMATCH",
+                 "trace_evidence_ids":[event["evidence_id"]],"steps":[e for e in related if e["kind"]=="step_end"],
+                 "observed_facts":related,"limitations":limitation,
+                 "expectation_basis":"APPROVED_FROZEN_RULE" if approved else "DECLARED_CASE_EXPECTATION",
+                 "source_binding":run.get("source_binding","unverified")})
+        elif (event["kind"] in _RESPONSES and _http_status(event.get("status")) is not None and event["status"]>=400
+              or event["kind"] in {"request_failed","api_failed","page_error"}):
+            # One projected request status, not two cards for its actual
+            # upstream and browser callbacks. Other request IDs never merge.
+            identity=(event["evidence_id"],event.get("request_id"),event.get("status")) if event.get("request_id") else (event["event_id"],)
+            if identity in technical_seen:continue
+            technical_seen.add(identity)
+            # Objective technical observations. A 403 may be the intended
+            # outcome of access control; no severity or defect is inferred.
+            scope=_card_scope(run,event["case_id"],event["case_version"],"event:"+event["event_id"])
+            fact={**scope,**_project_event(event),"status":"UNKNOWN","verification_status":"VERIFIED_OBSERVATION",
+                  "expected":None,"actual":event.get("status") if event["kind"] in _RESPONSES else event["kind"],
+                  "independent_readback":False,"trace_evidence_ids":[event["evidence_id"]],
+                  "evidence_refs":[{"evidence_id":event["evidence_id"],"evidence_digest":meta[event["evidence_id"]]["sha256"],"kind":"runtime_trace"}]}
+            if event["kind"] in _RESPONSES:fact["status_code"]=event["status"]
+            if event.get("path") not in (None,"[outside-scope]","[path-withheld]"):fact["path"]=event["path"]
+            if len(out["observed_facts"])<_PROBLEM_LIMIT:out["observed_facts"].append(fact)
+            if len(out["problems"])<_PROBLEM_LIMIT:
+                try:
+                    related,cut=_context_facts(run,events,proofs,meta,event["case_id"],event["case_version"],event["evidence_id"],event["seq"])
+                except (HTTPException,OSError,ValueError,KeyError,TypeError,RecursionError):
+                    related,cut=[],True
+                if cut:missing=True
+                out["problems"].append({**fact,"problem_id":_problem_id(scope),"kind":"TECHNICAL_OBSERVATION",
+                     "expectation_basis":"NOT_COLLECTED","steps":[r for r in related if r["kind"]=="step_end"],"observed_facts":related or [fact],
+                     "limitations":["请求错误、拒绝或浏览器异常已观察；是否违反要求仍未知。"]})
+        if len(out["problems"])>=_PROBLEM_LIMIT:
+            missing=True
+            break
+    out["status"]="PARTIAL" if missing else "AVAILABLE"
+    return out

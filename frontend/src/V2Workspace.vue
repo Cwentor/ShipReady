@@ -4,6 +4,7 @@ import Icon from './Icon.vue'
 import V2ProjectImport from './V2ProjectImport.vue'
 import V2CaseEditor from './V2CaseEditor.vue'
 import V2RunView from './V2RunView.vue'
+import V2ProblemCards from './V2ProblemCards.vue'
 import V2Analysis from './V2Analysis.vue'
 import V2Knowledge from './V2Knowledge.vue'
 import V2ApiCoverage from './V2ApiCoverage.vue'
@@ -13,10 +14,11 @@ import V2Scenarios from './V2Scenarios.vue'
 import V2SourceGraph from './V2SourceGraph.vue'
 import { active, errorText, formatDate, modes, query, read, short, showValue, statusLabel, targetLabel, tone, v2, v2Case, v2Project, v2Revision, v2Run, write } from './v2Api'
 import type { AnalysisTask, CaseDefinition, CaseVersion, ProjectRevision, Run, RunEvent } from './v2Api'
+const props=defineProps<{initialProjectId?:string;initialRevision?:string;initialRunId?:string;initialSection?:'project'|'knowledge'|'analysis'|'cases'|'run';initialImport?:boolean;initialCaseId?:string}>()
 const emit=defineEmits<{ legacy:[] }>()
 const sections={project:'01 项目与快照',cases:'02 用例与审核',run:'03 执行与复核',analysis:'04 AI',knowledge:'05 业务规则与覆盖',apiCoverage:'06 接口目录与覆盖',environment:'07 环境自检'}
 type Section=keyof typeof sections
-const section=ref<Section>('project')
+const section=ref<Section>(props.initialSection||'project')
 const projects=ref<ProjectRevision[]>([])
 const projectId=ref('')
 const revisions=ref<ProjectRevision[]>([])
@@ -166,7 +168,7 @@ async function selectProject(id:string,preferredRevision='',preserveSection=fals
   else problems.push('版本：'+errorText(r.reason))
   if(c.status==='fulfilled')cases.value=c.value
   else problems.push('用例：'+errorText(c.reason))
-  if(list.status==='fulfilled'){runs.value=list.value;if(list.value[0])void selectRun(list.value[0].run_id,list.value[0],false)}
+  if(list.status==='fulfilled'){runs.value=list.value;const chosen=list.value.find(x=>x.run_id===props.initialRunId&&x.project_id===id&&x.revision===revisionId.value)||list.value[0];if(chosen)void selectRun(chosen.run_id,chosen,false)}
   else problems.push('运行：'+errorText(list.reason))
   if(problems.length)error.value=problems.join('；')
  }finally{if(token===scope)scopeLoading.value=false}
@@ -178,8 +180,8 @@ async function loadProjects(){
   const list=await read<ProjectRevision[]>(v2+'/projects')
   if(token!==loadToken)return
   projects.value=list
-  const choice=list.find(p=>p.project_id===projectId.value)||list[0]
-  if(choice)await selectProject(choice.project_id,revisionId.value,true)
+  const choice=list.find(p=>p.project_id===projectId.value)||list.find(p=>p.project_id===props.initialProjectId)||list[0]
+  if(choice)await selectProject(choice.project_id,revisionId.value||props.initialRevision||'',true)
   else if(projectId.value)await selectProject('')
  }catch(err){if(token===loadToken)error.value=errorText(err)}
  finally{if(token===loadToken)projectLoading.value=false}
@@ -189,7 +191,7 @@ async function imported(item:ProjectRevision){
  projects.value=[item,...projects.value.filter(p=>p.project_id!==item.project_id)]
  projectLoading.value=false
  await selectProject(item.project_id,item.revision)
- notice.value='已保存不可变快照。下一步编写并人工批准用例。'
+ notice.value='已保存不可变快照。可以先探索项目，或者可选导入需求文档；确认范围后执行测试。'
 }
 async function diff(){
  if(!project.value?.parent_revision||diffBusy.value)return
@@ -281,7 +283,7 @@ function analyze(value?:Run,caseId?:string){
  preferredTask.value=value?'T3':'T1';preferredCase.value=caseId||'';section.value='analysis'
 }
 function draft(value:CaseDefinition){if(value.project_id===projectId.value){section.value='cases';newCase(value)}}
-onMounted(()=>void loadProjects())
+onMounted(async()=>{await loadProjects();if(props.initialCaseId&&section.value==='analysis'){preferredCase.value=props.initialCaseId;preferredTask.value='T3'}if(props.initialImport){await nextTick();projectImport.value?.open()}})
 onUnmounted(()=>{++scope;++loadToken;++runToken;++revisionToken;++fileToken;++historyToken;closeStream()})
 </script>
 <template>
@@ -319,6 +321,10 @@ onUnmounted(()=>{++scope;++loadToken;++runToken;++revisionToken;++fileToken;++hi
     <template v-else>
      <header class="v2-project-header"><p class="eyebrow">PROJECT / {{ modes[project.mode] }}</p><div class="v2-row v2-between"><h1>{{project.name}}</h1><span class="badge" :data-tone="project.source_binding==='verified'?'pass':'warn'">{{project.source_binding==='verified'?'快照已验证':'运行绑定未验证'}}</span></div><p class="v2-muted v2-wrap">当前目标：{{project.revision}} · {{project.revision===latest?.revision?'最新快照':'历史快照'}}</p></header>
      <template v-if="section==='project'">
+      <V2ProblemCards v-if="run&&run.revision===project.revision" :key="run.run_id" :run="run" compact @full="chooseSection('run')"/>
+      <section v-else class="v2-panel">
+       <h2>从发现问题开始</h2><p class="v2-muted">知识库可选。先探索项目页面、表单和可测范围；已有需求文档可导入供独立预期确认。没有运行时，不会宣称项目没有问题。</p><div class="v2-row v2-actions"><button class="button button-main" @click="chooseSection('cases')">开始项目探索</button><button class="button button-quiet" @click="chooseSection('knowledge')">可选：导入需求知识</button></div>
+      </section>
       <section class="v2-panel">
        <div class="v2-row v2-between"><h2>项目识别结果</h2><div class="v2-row v2-actions"><button class="button button-quiet" @click="chooseSection('knowledge')">登记业务需求与预期</button><button class="button button-quiet" @click="chooseSection('apiCoverage')">登记接口目录与覆盖</button><button class="button button-main" @click="chooseSection('cases')">下一步：用例与审核</button></div></div>
        <dl class="v2-definition"><dt>可执行验收</dt><dd>{{project.can_run?'可以（以实际运行为准）':'不可执行；可查看源码和缺口'}}</dd><dt>识别技术栈</dt><dd>{{project.stack.join('、')||'未识别'}}</dd><dt>入口 / 资源根</dt><dd>{{project.entry||'未识别'}} · {{project.asset_root||'项目根目录'}}</dd><dt>识别构建产物</dt><dd>{{project.artifacts?.join('、')||'无'}}</dd><dt>可登记模式</dt><dd>{{project.available_modes?.map(m=>modes[m]||m).join('、')||modes[project.mode]}}</dd><dt>快照摘要</dt><dd class="mono">{{project.content_digest||'—'}}</dd><dt>源文件</dt><dd>{{project.files.length}} 个已保存文件 · {{project.ignored.length}} 个忽略路径</dd></dl>
@@ -349,11 +355,11 @@ onUnmounted(()=>{++scope;++loadToken;++runToken;++revisionToken;++fileToken;++hi
      </template>
      <template v-if="section==='run'">
       <section class="v2-panel" aria-label="新建功能验收"><h2>新建功能验收</h2><p class="v2-muted">固定目标快照：{{short(project.revision)}} · 不调用 AI · 仅执行人工批准规则。</p><p v-if="!project.can_run" class="v2-notice">此版本尚不可执行，请回项目页查看缺口。</p><div class="v2-row v2-actions"><button class="button button-quiet" :disabled="!approved.length" @click="selectedCaseIds=approved.map(c=>c.case_id).slice(0,30)">全选已批准（最多 30）</button><button class="button button-quiet" @click="selectedCaseIds=[]">清空选择</button></div><div class="v2-checkgroup v2-column"><label v-for="item in approved" :key="item.case_id" class="v2-check"><input type="checkbox" :value="item.case_id" v-model="selectedCaseIds"/>{{item.title}} · v{{item.case_version}}</label><p v-if="!approved.length" class="v2-muted">暂无已批准的最新用例。</p></div><label v-if="serviceScope" class="v2-check"><input type="checkbox" v-model="confirmScenarioIsolation"/> 确认本次目标为已授权的独立测试服务及测试数据；生成场景用例执行需勾选（每次运行重新确认）。</label><button class="button button-main" :disabled="!canRun" @click="startRun()">{{busy?'正在提交…':'运行 '+validSelection.length+' 个用例'}}</button></section>
-      <V2RunView v-if="run" :key="run.run_id" :run="run" :runs="runs" :project-cases="cases" :target-revision="project" :busy="busy" :stream="stream" @cancel="cancel" @retest="startRun" @analyze="analyze"/>
+      <V2RunView v-if="run" :key="run.run_id" :run="run" :runs="runs" :project-cases="cases" :target-revision="project" :busy="busy" :stream="stream" @cancel="cancel" @retest="startRun" @analyze="analyze" @drafts="rev=>{chooseRevision(rev);chooseSection('cases')}"/>
       <p v-else class="v2-muted">没有选中验收运行。</p>
      </template>
      <V2ApiCoverage v-if="section==='apiCoverage'" :key="projectId+':'+revisionId" :project="project" :run="run" :runs="runs"/>
-     <V2Knowledge v-if="section==='knowledge'" :key="projectId+':'+revisionId" :project="project" :run="run" :runs="runs" @case-draft="requirementCase"/>
+     <V2Knowledge v-if="section==='knowledge'" :key="projectId+':'+revisionId" :project="project" :run="run" :runs="runs" @case-draft="requirementCase" @documents-changed="reloadCases().catch(err=>error=errorText(err))"/>
      <V2Analysis v-if="section==='analysis'" :key="projectId" :project="project" :run="run" :preferred-case="preferredCase" :preferred-task="preferredTask" @draft="draft"/>
     </template>
    </main>
