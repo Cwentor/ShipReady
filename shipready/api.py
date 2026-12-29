@@ -33,6 +33,7 @@ from . import __version__
 from .data_lock import hold_data_directory
 from .db import ACTIVE, TERMINAL, RunStore
 from .v2_common import request_scope
+from .qualified_owner_context import OwnerBindings, owner_bindings_scope
 from .projects import (
     AddProjectRevision, CreateProject, MAX_PAYLOAD_BYTES, REVISION,
     ProjectLimitError, ProjectRevisionConflict, ProjectSnapshotError, ProjectStore, ProjectWriteError,
@@ -45,7 +46,7 @@ FIXTURES = ("good", "faulty")
 # Each v2 domain owns its router and database tables. Legacy routes and storage
 # remain untouched. These imports are resolved at application construction.
 V2_MODULES = ("v2_projects", "v2_cases", "v2_runs", "v2_source", "v2_analysis", "v2_knowledge", "v2_api_coverage", "v2_reports", "v2_environment",
-              "v2_project_profile", "v2_scenarios", "v2_runtime_events", "v2_model_status")
+              "v2_project_profile", "v2_scenarios", "v2_runtime_events", "v2_model_status", "v2_explore", "problem_advice", "problem_cards")
 V2_PREREQUISITES = {
     "v2_cases": ("v2_projects",),
     "v2_runs": ("v2_projects", "v2_cases", "v2_execution"),
@@ -59,6 +60,9 @@ V2_PREREQUISITES = {
     "v2_scenarios": ("v2_projects", "v2_cases", "v2_project_profile", "v2_knowledge", "v2_api_coverage", "v2_runs", "scenario_generation"),
     "v2_runtime_events": ("v2_runs", "runtime_events"),
     "v2_model_status": (),
+    "v2_explore": ("v2_projects", "v2_scenarios"),
+    "problem_advice": ("v2_runs", "v2_source"),
+    "problem_cards": ("v2_runs", "runtime_events", "v2_source", "problem_advice"),
 }
 MAX_ACTIVE = 8
 MAX_EVENTS = 300
@@ -73,7 +77,7 @@ MEDIA_TYPES = {
     ".webm": "video/webm", ".mp4": "video/mp4", ".pdf": "application/pdf",
 }
 MODEL_SECRET_NAMES = (
-    "SHIPREADY_API_KEY", "SHIPREADY_MODEL_API_KEY", "OPENAI_API_KEY",
+    "SHIPREADY_API_KEY", "SHIPREADY_MODEL_API_KEY", "SHIPREADY_API_PROVIDER_KEY", "OPENAI_API_KEY",
 )
 STATUS_ALIASES = {
     "PASSED": "PASS", "FAILED": "FAIL", "ERROR": "BLOCKED",
@@ -91,6 +95,9 @@ class NewRun(BaseModel):
 
 def _is_v2(path: str) -> bool:
     return path == "/api/v2" or path.startswith("/api/v2/")
+
+def _structured_api(path: str) -> bool:
+    return _is_v2(path) or path == "/api/v6" or path.startswith("/api/v6/")
 
 
 def _v2_error(request: Request, status: int, code: str, detail: str, *, field: str | None = None,
@@ -117,10 +124,13 @@ class _V2BoundedJsonMiddleware:
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         path = str(scope.get("path", "")).rstrip("/")
-        if (scope.get("type") != "http" or not _is_v2(path)
+        if (scope.get("type") != "http" or not _structured_api(path)
                 or scope.get("method") not in {"POST", "PUT", "PATCH"}
                 or path == "/api/v2/projects/import"
-                or re.fullmatch(r"/api/v2/projects/[^/]+/revisions", path)):
+                or re.fullmatch(r"/api/v2/projects/[^/]+/revisions", path)
+                or (scope.get("method") == "POST" and (
+                    path in {"/api/v6/projects/import-preflight", "/api/v6/projects/smart-import-preflight", "/api/v6/projects/smart-import"}
+                    or re.fullmatch(r"/api/v6/projects/[^/]+/revisions/(?:import-preflight|smart-import-preflight|smart-import)", path)))):
             await self.app(scope, receive, send)
             return
         limit = 28 * 1024 * 1024 if path == "/api/v2/cases/import" else 2 * 1024 * 1024
@@ -632,15 +642,53 @@ def create_app(
     data_dir: Path | None = None,
     verifier: Verify | None = None,
     project_verifier: VerifyProject | None = None,
+    owner_bindings: OwnerBindings | None = None,
+    auth_mode: str | None = None,
+    v6_owner_registry: Any | None = None,
+    v6_owner_task_runtime: Any | None = None,
 ) -> FastAPI:
+    # A trusted local embedder can configure concrete qualified registries.
+    # CLI defaults to None; no JSON/route/project setting can enable this.
+    if owner_bindings is not None and type(owner_bindings) is not OwnerBindings:
+        raise TypeError("Owner runner requires local trusted bindings")
     verify = verifier or _default_verify
     verify_project = project_verifier or _default_project_verify
     v2_components = _v2_components()
+    from .v6_auth import AuthRuntime, requested_mode
+    from .v6_owner_registration import OwnerTaskRegistry, OwnerTaskRefused
+    from .v6_owner_task_api import OwnerTaskApiRuntime, create_router as create_v6_owner_task_router
+    if v6_owner_registry is not None and type(v6_owner_registry) is not OwnerTaskRegistry:
+        raise TypeError("V6 owner task registry requires explicit local startup binding")
+    owner_task_registry = v6_owner_registry or OwnerTaskRegistry()
+    if v6_owner_task_runtime is not None and (
+            type(v6_owner_task_runtime) is not OwnerTaskApiRuntime
+            or v6_owner_task_runtime.registry is not owner_task_registry):
+        raise TypeError("V6 owner task runtime requires exact trusted registry binding")
+    # Explicit embedded empty test stores retain the prior direct API contract.
+    # The normal module/launcher is authenticated by default.
+    selected_auth_mode = requested_mode(auth_mode if auth_mode is not None else ("legacy" if data_dir is not None and "SHIPREADY_V6_MODE" not in os.environ else None))
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        directory = (data_dir or Path(os.environ.get("SHIPREADY_DATA_DIR", REPO / "var" / "shipready"))).resolve()
+    async def app_lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # A demo launched from the CLI never inherits the personal data path.
+        # Only an explicit trusted embedded test can select another demo root.
+        if selected_auth_mode == "demo":
+            directory = (data_dir or REPO / "var" / "shipready-demo").resolve()
+            if data_dir is None and directory == Path(os.environ.get("SHIPREADY_DATA_DIR", REPO / "var" / "shipready")).resolve():
+                raise RuntimeError("Demo and personal stores must be separate")
+            if directory.exists() and not (directory / "v6-auth.sqlite3").exists() and any(directory.iterdir()):
+                raise RuntimeError("Demo requires its own new or registered store")
+        else:
+            directory = (data_dir or Path(os.environ.get("SHIPREADY_DATA_DIR", REPO / "var" / "shipready"))).resolve()
         with hold_data_directory(directory):
+            app.state.auth = AuthRuntime(directory, selected_auth_mode)
+            if v6_owner_task_runtime is not None and app.state.auth.mode != "personal":
+                raise RuntimeError("Fixed owner task runtime requires an authenticated personal instance")
+            if app.state.auth.mode == "demo":
+                if v6_owner_registry is not None:
+                    raise RuntimeError("The demo cannot use an owner task registry")
+                from .v6_demo import provision_demo
+                provision_demo(directory)
             artifacts = directory / "evidence"
             artifacts.mkdir(parents=True, exist_ok=True)
             store = RunStore(directory / "runs.sqlite3")
@@ -654,20 +702,37 @@ def create_app(
             app.state.tasks = {}
             app.state.capacity = asyncio.Semaphore(1)
             app.state.v2_data_dir = directory
-            with request_scope(directory):
+            with request_scope(directory), owner_bindings_scope(owner_bindings):
                 await _v2_hooks(v2_components, ("recover_interrupted_runs", "recover_interrupted_analysis"))
             try:
                 yield
             finally:
                 try:
-                    with request_scope(directory):
-                        await _v2_hooks(v2_components, ("shutdown_runs", "shutdown_analysis"))
+                    with request_scope(directory), owner_bindings_scope(owner_bindings):
+                        try:
+                            if v6_owner_task_runtime is not None:
+                                await v6_owner_task_runtime.shutdown()
+                        finally:
+                            await _v2_hooks(v2_components, ("shutdown_runs", "shutdown_analysis"))
                 finally:
                     tasks = list(app.state.tasks.values())
                     for task in tasks:
                         task.cancel()
                     if tasks:
                         await asyncio.gather(*tasks, return_exceptions=True)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Trusted embedders may have created the fixed local driver before
+        # application startup. Fail-closed startup must close it as well,
+        # including profile rejection and storage-lock failure. Shutdown is
+        # explicitly idempotent; the normal path closes it under its scope.
+        try:
+            async with app_lifespan(app):
+                yield
+        finally:
+            if v6_owner_task_runtime is not None:
+                await v6_owner_task_runtime.shutdown()
 
     app = FastAPI(title="ShipReady", version=__version__, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
@@ -676,7 +741,7 @@ def create_app(
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
         # Pydantic includes the supplied value by default. Never reflect it.
-        if _is_v2(request.url.path):
+        if _structured_api(request.url.path):
             first = exc.errors()[0] if exc.errors() else {}
             # Extra field names are user-controlled and may themselves be
             # sensitive. Only expose the safe schema location for other errors.
@@ -691,7 +756,7 @@ def create_app(
 
     @app.exception_handler(StarletteHTTPException)
     async def local_http_error(request: Request, exc: StarletteHTTPException) -> Response:
-        if not _is_v2(request.url.path):
+        if not _structured_api(request.url.path):
             return await http_exception_handler(request, exc)
         detail = exc.detail
         if isinstance(detail, dict) and isinstance(detail.get("code"), str) and isinstance(detail.get("detail"), str):
@@ -706,7 +771,7 @@ def create_app(
 
     @app.middleware("http")
     async def local_api(request: Request, call_next: Callable):
-        v2 = _is_v2(request.url.path)
+        v2 = _structured_api(request.url.path)
         if v2:
             request.state.request_id = uuid4().hex
         if request.url.path.startswith("/api/") and request.method not in {"GET", "HEAD", "OPTIONS"}:
@@ -721,9 +786,19 @@ def create_app(
                     if v2:
                         return _v2_error(request, 403, "ORIGIN_NOT_ALLOWED", "仅允许本机工作台操作。")
                     return JSONResponse({"detail": "This workbench accepts local browser actions only."}, status_code=403)
-        if v2:
+        auth = getattr(request.app.state, "auth", None)
+        if auth is not None:
+            denied = await auth.gate(request)
+            if denied is not None:
+                denied.headers.setdefault("X-Content-Type-Options", "nosniff")
+                denied.headers.setdefault("Cache-Control", "no-store")
+                return denied
+        elif selected_auth_mode != "legacy":
+            return JSONResponse({"detail":"工作台尚未完成本机初始化。"},status_code=503)
+        if v2 or request.url.path.startswith("/api/v6/"):
             directory = getattr(request.app.state, "v2_data_dir", data_dir or Path(os.environ.get("SHIPREADY_DATA_DIR", REPO / "var" / "shipready")))
-            with request_scope(directory, request.state.request_id):
+            request.state.request_id = getattr(request.state,"request_id",uuid4().hex)
+            with request_scope(directory, request.state.request_id), owner_bindings_scope(owner_bindings):
                 response = await call_next(request)
             response.headers.setdefault("X-Request-ID", request.state.request_id)
         else:
@@ -731,6 +806,10 @@ def create_app(
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         if request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
+        if auth is not None and auth.mode != "legacy":
+            response.headers.setdefault("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'")
+            response.headers.setdefault("Referrer-Policy", "no-referrer")
+            response.headers.setdefault("X-Frame-Options", "DENY")
         return response
 
     def require_run(request: Request, run_id: str) -> dict[str, Any]:
@@ -1070,6 +1149,64 @@ def create_app(
 
     for component in v2_components:
         app.include_router(component.router, prefix="/api/v2")
+
+    from .v6_judgments import router as v6_judgments_router
+    app.include_router(v6_judgments_router)
+    from .v6_demo import router as v6_demo_router
+    app.include_router(v6_demo_router)
+    from .v6_feature_tree import router as v6_feature_tree_router
+    app.include_router(v6_feature_tree_router,prefix="/api/v6")
+    from .v6_import_preflight import router as v6_import_preflight_router
+    from .v6_feature_labels import router as v6_feature_labels_router
+    app.include_router(v6_import_preflight_router,prefix="/api/v6")
+    from .v61_smart_import import router as v61_smart_import_router
+    app.include_router(v61_smart_import_router,prefix="/api/v6")
+    app.include_router(v6_feature_labels_router,prefix="/api/v6")
+    from .v6_model_profile import router as v6_model_profile_router
+    app.include_router(v6_model_profile_router)
+    from .v6_sol_brief import router as sol_brief_router
+    app.include_router(sol_brief_router)
+    from .v61_project_analysis import router as v61_project_analysis_router
+    app.include_router(v61_project_analysis_router)
+    from .v62_features import router as v62_features_router
+    app.include_router(v62_features_router)
+    from .v62_cases import router as v62_cases_router
+    app.include_router(v62_cases_router)
+    from .v62_execution import router as v62_execution_router
+    app.include_router(v62_execution_router)
+    from .v6_problem_summary import router as v6_problem_summary_router
+    app.include_router(v6_problem_summary_router)
+    app.include_router(create_v6_owner_task_router(v6_owner_task_runtime))
+
+    @app.get("/api/v6/owner-task/status")
+    def v6_owner_status(request: Request):
+        return owner_task_registry.get_status()
+
+    @app.get("/api/v6/projects/{project_id}/revisions/{revision}/owner-tasks")
+    def v6_owner_tasks(project_id: str, revision: str, request: Request):
+        from .v2_projects import get_revision
+        get_revision(project_id,revision)
+        try:
+            entries=owner_task_registry.list_available(project_id,revision)
+        except OwnerTaskRefused as exc:
+            raise HTTPException(422,"固定业主任务作用域无效。") from None
+        return {"project_id":project_id,"revision":revision,"status":owner_task_registry.get_status(),"registrations":entries,"auto_execute":False,"formal_owner_live":False}
+
+    @app.post("/api/v6/projects/{project_id}/revisions/{revision}/impact-preview")
+    async def v6_impact_preview(project_id: str, revision: str, request: Request):
+        try:
+            body = await request.json()
+        except (ValueError,UnicodeError):
+            raise HTTPException(422,"请提交有效的修改片段。") from None
+        from .v6_impact_preview import preview_impact
+        return await asyncio.to_thread(preview_impact,project_id,revision,body)
+
+    @app.get("/api/v6/projects/{project_id}/revisions/{revision}/source-review")
+    def v6_source_review(project_id: str, revision: str, request: Request, scope: str = "all"):
+        if set(request.query_params.keys()) - {"scope"} or len(request.query_params.getlist("scope")) > 1:
+            raise HTTPException(422,"扫描范围参数无效。")
+        from .v6_source_review import review_source
+        return review_source(project_id,revision,scope)
 
     @app.get("/{resource:path}", include_in_schema=False)
     async def workbench(resource: str):

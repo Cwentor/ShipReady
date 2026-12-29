@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import V2RuntimeTrace from './V2RuntimeTrace.vue'
+import V2ProblemCards from './V2ProblemCards.vue'
 import { active, errorText, evidenceUrl, formatDate, query, read, short, showValue, statusLabel, targetLabel, tone, v2, v2Run } from './v2Api'
 import type { Advice, CaseVersion, Comparison, Impact, Observation, ProjectRevision, Run, SourceDetail, SourceRef, SourceResult } from './v2Api'
 const props=defineProps<{ run:Run; runs:Run[]; projectCases:CaseVersion[]; targetRevision?:ProjectRevision; busy:boolean; stream:string }>()
-const emit=defineEmits<{ cancel:[]; retest:[ids:string[],versions:Record<string,number>]; analyze:[run:Run,caseId?:string] }>()
+const emit=defineEmits<{ cancel:[]; retest:[ids:string[],versions:Record<string,number>]; analyze:[run:Run,caseId?:string]; drafts:[revision:string] }>()
 const picked = ref('')
 const diag = ref<SourceResult>()
 const impact = ref<Impact>()
@@ -135,6 +136,7 @@ async function compare() {
    <p v-if="run.recorded_status" class="v2-notice">历史状态：{{statusLabel(run.recorded_status)}}。部分证据无法核验，当前结论已重新评估。</p>
    <div v-if="done" class="v2-row v2-actions"><a class="button button-quiet" :href="v2Run(run.run_id)+'/report.html'" target="_blank" rel="noopener">HTML 报告</a><a class="button button-quiet" :href="v2Run(run.run_id)+'/report.json'" download>JSON 报告</a><a class="button button-quiet" :href="v2Run(run.run_id)+'/report.pdf'" download>PDF 报告</a><a class="button button-quiet" :href="v2Run(run.run_id)+'/FIX_TASKS.md'" download>修复任务</a><button class="button button-quiet" @click="emit('analyze',run,pickedObservation?.case_id)">AI 分析</button></div>
   </header>
+  <V2ProblemCards :run="run" :runs="runs" :project-cases="projectCases" :target-revision="targetRevision" :busy="busy" @retest="(ids,versions)=>emit('retest',ids,versions)" @analyze="caseId=>emit('analyze',run,caseId)" @drafts="emit('drafts',run.revision)"/>
   <section class="v2-panel">
    <h3>用例及实测结论</h3>
    <div v-for="row in selectedRows" :key="row.case_id" class="v2-list-row">
@@ -142,6 +144,39 @@ async function compare() {
    </div>
    <p v-if="!selectedRows.length" class="v2-muted">尚未记录用例结果。</p>
   </section>
+  <details class="v2-panel" aria-label="本轮固定执行计划">
+   <summary>执行计划与策略（{{run.execution_plans?.length||0}}）</summary>
+   <p class="v2-muted">计划只表示本轮固定的目标和策略，不证明动作发生。原隔离浏览器的原生提交守卫仍有效，业主独立通道未核验时不可运行。</p>
+   <p v-if="!run.execution_plans?.length" class="v2-muted">历史版本未采集独立执行计划。</p>
+   <article v-for="plan in run.execution_plans||[]" :key="plan.plan_digest" class="v2-subpanel">
+    <strong>{{casesById.get(plan.case_id)?.title||plan.case_id}} · v{{plan.case_version}}</strong>
+    <p class="v2-muted v2-wrap">{{plan.lane}} · {{plan.trigger_kind}} · {{plan.readiness}}</p>
+    <p v-if="plan.block_reason" class="v2-muted v2-wrap">{{plan.block_reason}}</p>
+    <small class="v2-wrap">策略 {{short(plan.policy_digest)}} · 目标 {{short(plan.target_digest)}}</small>
+   </article>
+  </details>
+  <details v-if="run.owner_operation_ledger" class="v2-panel" aria-label="独立操作键审计">
+   <summary>独立操作键审计</summary>
+   <p class="v2-muted">七阶段只接受固定版本、可信触发与独立回读的证据；当前无法核验时不复用历史通过结论。</p>
+   <p class="v2-wrap"><strong>当前证据结论：{{run.owner_operation_ledger.status}}</strong> · {{run.owner_operation_ledger.reason_code}}</p>
+   <p v-if="run.owner_operation_ledger.recorded_status" class="v2-muted">历史记录：{{run.owner_operation_ledger.recorded_status}}（不改写）</p>
+   <small v-if="run.owner_operation_ledger.evidence_status">证据：{{run.owner_operation_ledger.evidence_status}}</small>
+  </details>
+  <details v-else class="v2-panel" aria-label="独立预期审计账本">
+   <summary>独立预期审计账本（{{run.verdict_ledger?.entries.length||0}}）</summary>
+   <p class="v2-muted">分别显示动作执行、断言和证据核验；缺失不算通过，复核不会改写保存的历史结论。</p>
+   <p v-if="!run.verdict_ledger" class="v2-muted">尚未读取审计账本。</p>
+   <template v-else>
+    <p class="v2-muted">{{run.verdict_ledger.status}}</p>
+    <article v-for="(entry,i) in run.verdict_ledger.entries.slice(0,50)" :key="entry.case_id+':'+entry.assertion_id+':'+i" class="v2-subpanel">
+     <strong>{{casesById.get(entry.case_id)?.title||entry.case_id}} · {{entry.assertion_id}}</strong>
+     <p class="v2-wrap">动作 {{entry.execution_status}} · 断言 {{entry.assertion_status}} · 证据 {{entry.evidence_status}}</p>
+     <small class="v2-muted v2-wrap">{{entry.reason_code}}</small>
+    </article>
+    <p v-if="run.verdict_ledger.entries.length>50" class="v2-muted">这里预览前 50 条；完整详情保留在本轮只读报告数据。</p>
+    <ul v-if="run.verdict_ledger.limitations?.length"><li v-for="item in run.verdict_ledger.limitations" :key="item">{{item}}</li></ul>
+   </template>
+  </details>
   <section class="v2-panel" aria-label="原始验收证据">
    <h3>断言与原始证据</h3>
    <p v-if="!observations.length" class="v2-muted">尚无实际观察。不会把待执行或缺失证据标为通过。</p>

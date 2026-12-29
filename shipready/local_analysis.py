@@ -10,7 +10,7 @@ import math
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from .model_gateway import GatewayError, GatewaySettings, _exhaustive_json
+from .model_gateway import GatewayError, GatewaySettings, _exhaustive_json, _chat_endpoint
 
 MODEL = "qwen3.5:9b-q4_K_M"
 PROMPTS = Path(__file__).with_name("prompts")
@@ -43,7 +43,7 @@ _SECRET = re.compile(
     r"\b[A-Za-z0-9_+.-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|"
     r"(?<![A-Za-z0-9])1[3-9]\d{9}(?![A-Za-z0-9])|(?<![A-Za-z0-9])\d{17}[\dXx](?![A-Za-z0-9])"
 )
-_SECRETS_ENV = ("SHIPREADY_API_KEY", "SHIPREADY_MODEL_API_KEY", "OPENAI_API_KEY")
+_SECRETS_ENV = ("SHIPREADY_API_KEY", "SHIPREADY_API_PROVIDER_KEY", "SHIPREADY_MODEL_API_KEY", "OPENAI_API_KEY")
 _BLOCK_PATH = re.compile(r"(?i)(?:^|/)(?:\.env(?:\..*)?|\.git|\.ssh|secrets?|credentials?|.*\.(?:pem|key|pfx|p12))(?:$|/)")
 
 
@@ -100,32 +100,180 @@ def prompt(task: str, data: dict | None = None) -> str:
     return system
 
 
+# Split provider settings are opt-in and isolated from legacy launcher vars.
+# A dedicated marker (including an unknown/typo prefixed marker) must never
+# silently borrow the other provider's shared configuration.
+LEGACY_ENV="LEGACY_SHARED_ENV"
+QWEN_ENV="DEDICATED_QWEN_ENV"
+API_ENV="DEDICATED_API_ENV"
+_LEGACY_API_FIELDS={"SHIPREADY_API_BASE_URL","SHIPREADY_API_KEY"}
+_QWEN_FIELDS={"SHIPREADY_QWEN_ENABLED","SHIPREADY_QWEN_BASE_URL","SHIPREADY_QWEN_MODEL",
+              "SHIPREADY_QWEN_TIMEOUT_S","SHIPREADY_QWEN_MAX_TOKENS"}
+_DEDICATED_API_FIELDS={"SHIPREADY_API_ENABLED","SHIPREADY_API_PROVIDER_BASE_URL","SHIPREADY_API_PROVIDER_KEY",
+                       "SHIPREADY_API_MODEL","SHIPREADY_API_TIMEOUT_S","SHIPREADY_API_MAX_TOKENS",
+                       "SHIPREADY_API_TOKEN_FIELD","SHIPREADY_API_ALLOW_LOOPBACK_HTTP"}
+
+_PUBLIC_GATEWAY_SETTINGS = frozenset({
+    "SHIPREADY_LIVE_ENABLED", "SHIPREADY_API_BASE_URL", "SHIPREADY_MODEL", "SHIPREADY_MODEL_TOKEN_FIELD",
+    "SHIPREADY_MODEL_ALLOW_LOOPBACK_HTTP", "SHIPREADY_MODEL_TIMEOUT_S", "SHIPREADY_MODEL_MAX_TOKENS",
+    "SHIPREADY_MODEL_MAX_RETRIES", "SHIPREADY_MODEL_CALL_BUDGET",
+})
+
+
+def split_provider_configuration(env=None):
+    values=os.environ if env is None else env
+    return any(key.startswith("SHIPREADY_QWEN_") or
+               (key.startswith("SHIPREADY_API_") and key not in _LEGACY_API_FIELDS) for key in values)
+
+
+def provider_configuration_source(provider,env=None):
+    if not split_provider_configuration(env):return LEGACY_ENV
+    if provider=="local":return QWEN_ENV
+    if provider=="api":return API_ENV
+    raise GatewayError("未支持的模型配置通道")
+
+
+def provider_enablement(provider,env=None):
+    """Only public flag; unknown dedicated lane is not a legacy fallback."""
+    values=os.environ if env is None else env
+    source=provider_configuration_source(provider,values)
+    key=("SHIPREADY_LIVE_ENABLED" if source==LEGACY_ENV else
+         "SHIPREADY_QWEN_ENABLED" if source==QWEN_ENV else "SHIPREADY_API_ENABLED")
+    flag=values.get(key)
+    if flag=="1":return "ENABLED"
+    if source==LEGACY_ENV or flag=="0":return "DISABLED"
+    return "UNCONFIGURED"
+
+
+def public_gateway_environment(env=None):
+    """Legacy public-only view; never access real credential values."""
+    values=os.environ if env is None else env
+    public={key:values[key] for key in _PUBLIC_GATEWAY_SETTINGS if key in values}
+    if "SHIPREADY_API_KEY" in set(values):
+        public["SHIPREADY_API_KEY"]="presence-not-verified"
+    return public
+
+
+def _dedicated_qwen_settings(values):
+    if any(key.startswith("SHIPREADY_QWEN_") and key not in _QWEN_FIELDS for key in values):
+        raise GatewayError("专用千问包含未知配置字段；未回退共享配置。")
+    if values.get("SHIPREADY_QWEN_ENABLED")!="1":
+        raise GatewayError("专用千问配置未启用或缺失；不读取共享 API 配置。")
+    # Dedicated local Ollama needs no real credential. The temporary constant
+    # is only used to reuse the gateway's existing bound/config validator;
+    # it is removed before creating the usable settings object.
+    mapped={"SHIPREADY_LIVE_ENABLED":"1","SHIPREADY_API_KEY":"local-validation-only",
+            "SHIPREADY_API_BASE_URL":values.get("SHIPREADY_QWEN_BASE_URL",""),
+            "SHIPREADY_MODEL":values.get("SHIPREADY_QWEN_MODEL",MODEL),
+            "SHIPREADY_MODEL_ALLOW_LOOPBACK_HTTP":"1","SHIPREADY_MODEL_TOKEN_FIELD":"max_tokens",
+            "SHIPREADY_MODEL_TIMEOUT_S":values.get("SHIPREADY_QWEN_TIMEOUT_S","90"),
+            "SHIPREADY_MODEL_MAX_TOKENS":values.get("SHIPREADY_QWEN_MAX_TOKENS","2048"),
+            "SHIPREADY_MODEL_MAX_RETRIES":"0","SHIPREADY_MODEL_CALL_BUDGET":"1"}
+    return replace(GatewaySettings.from_env(mapped),api_key="")
+
+
+def _dedicated_api_settings(values,public_only):
+    if any(key.startswith("SHIPREADY_API_") and key not in _DEDICATED_API_FIELDS|_LEGACY_API_FIELDS for key in values):
+        raise GatewayError("专用 API 包含未知配置字段；未回退共享配置。")
+    if values.get("SHIPREADY_API_ENABLED")!="1":
+        raise GatewayError("专用 API 配置未启用或缺失；不读取共享或千问配置。")
+    # The dedicated URI and key use new names not overwritten by the old
+    # Qwen launcher. Public settings only examine the credential variable
+    # name, never its value.
+    key=""
+    if public_only:
+        if "SHIPREADY_API_PROVIDER_KEY" in set(values):key="presence-not-verified"
+    else:
+        key=values.get("SHIPREADY_API_PROVIDER_KEY","")
+    mapped={"SHIPREADY_LIVE_ENABLED":"1","SHIPREADY_API_KEY":key,
+            "SHIPREADY_API_BASE_URL":values.get("SHIPREADY_API_PROVIDER_BASE_URL",""),
+            "SHIPREADY_MODEL":values.get("SHIPREADY_API_MODEL",""),
+            "SHIPREADY_MODEL_ALLOW_LOOPBACK_HTTP":values.get("SHIPREADY_API_ALLOW_LOOPBACK_HTTP","0"),
+            "SHIPREADY_MODEL_TOKEN_FIELD":values.get("SHIPREADY_API_TOKEN_FIELD","max_tokens"),
+            "SHIPREADY_MODEL_TIMEOUT_S":values.get("SHIPREADY_API_TIMEOUT_S","20"),
+            "SHIPREADY_MODEL_MAX_TOKENS":values.get("SHIPREADY_API_MAX_TOKENS","320"),
+            "SHIPREADY_MODEL_MAX_RETRIES":"0","SHIPREADY_MODEL_CALL_BUDGET":"1"}
+    return GatewaySettings.from_env(mapped)
+
+
+def _valid_qwen_gateway(s):
+    # Never accept a remote provider, DNS hostname, different portless route,
+    # credential-bearing URL or another model. Shared and split modes have
+    # identical destination safety requirements.
+    try:
+        u=urlsplit(s.endpoint)
+        valid=(u.scheme=="http" and ipaddress.ip_address(u.hostname or "").is_loopback
+               and u.port is not None and 1<=u.port<=65535 and u.path=="/v1/chat/completions"
+               and not u.query and not u.fragment and not u.username and not u.password
+               and u.netloc.isascii())
+    except ValueError:
+        return False
+    return valid and s.model==MODEL and s.token_field=="max_tokens"
+
+
 @dataclass(frozen=True)
 class LocalSettings:
     gateway: GatewaySettings
     max_tokens: int
+    configuration_source: str=LEGACY_ENV
+    preview_only: bool=False
 
     @classmethod
-    def configured(cls, env=None) -> "LocalSettings":
-        s = GatewaySettings.from_env(env)
-        # Never accept a remote provider even if the old fixture gateway
-        # supports one. Literal loopback, explicit port, exact Ollama route.
-        try:
-            u = urlsplit(s.endpoint)
-            ip = ipaddress.ip_address(u.hostname or "")
-            valid = (u.scheme == "http" and ip.is_loopback and u.port is not None
-                     and 1 <= u.port <= 65535 and u.path == "/v1/chat/completions"
-                     and not u.query and not u.fragment and not u.username and not u.password)
-        except ValueError:
-            valid = False
-        if not valid or s.model != MODEL or s.token_field != "max_tokens":
+    def configured(cls, env=None, *, public_only=False) -> "LocalSettings":
+        values=os.environ if env is None else env
+        source=provider_configuration_source("local",values)
+        if source==QWEN_ENV:
+            s=_dedicated_qwen_settings(values)
+        else:
+            s=GatewaySettings.from_env(public_gateway_environment(values) if public_only else values)
+        if not _valid_qwen_gateway(s):
             raise GatewayError("本地分析仅支持已配置的回环 Ollama 与现有千问模型")
-        return cls(s, min(s.max_tokens, MAX_OUTPUT))
+        return cls(s,min(s.max_tokens,MAX_OUTPUT),source,public_only)
 
     def cache_fields(self) -> dict:
-        return {"endpoint": self.gateway.endpoint, "model": self.gateway.model,
-                "max_tokens": self.max_tokens, "timeout_s": self.gateway.timeout_s,
-                "temperature": 0, "context_limit": MAX_CONTEXT, "schema_version": 4}
+        result={"endpoint":self.gateway.endpoint,"model":self.gateway.model,
+                "max_tokens":self.max_tokens,"timeout_s":self.gateway.timeout_s,
+                "temperature":0,"context_limit":MAX_CONTEXT,"schema_version":4}
+        # No change to the existing legacy cache/preview identity.
+        if self.configuration_source!=LEGACY_ENV:result["configuration_source"]=self.configuration_source
+        return result
+
+
+def _literal_loopback(endpoint):
+    try:
+        url=urlsplit(endpoint)
+        return (url.scheme in ("http","https") and
+                ipaddress.ip_address(url.hostname or "").is_loopback)
+    except ValueError:
+        return False
+
+
+@dataclass(frozen=True)
+class APISettings:
+    """Explicit generic API; project payloads cannot supply URI/key/model."""
+    gateway: GatewaySettings
+    max_tokens: int
+    preview_only: bool=False
+    configuration_source: str=LEGACY_ENV
+
+    @classmethod
+    def configured(cls, env=None, *, public_only=False):
+        values=os.environ if env is None else env
+        source=provider_configuration_source("api",values)
+        g=(_dedicated_api_settings(values,public_only) if source==API_ENV else
+           GatewaySettings.from_env(public_gateway_environment(values) if public_only else values))
+        return cls(g,min(g.max_tokens,MAX_OUTPUT),public_only,source)
+
+    @property
+    def local_only(self):
+        return _literal_loopback(self.gateway.endpoint)
+
+    def cache_fields(self):
+        result={"provider":"explicit_api","endpoint":self.gateway.endpoint,"model":self.gateway.model,
+                "max_tokens":self.max_tokens,"timeout_s":self.gateway.timeout_s,
+                "token_field":self.gateway.token_field,"temperature":0,"context_limit":MAX_CONTEXT,"schema_version":4}
+        if self.configuration_source!=LEGACY_ENV:result["configuration_source"]=self.configuration_source
+        return result
 
 
 # Outbound aliases are deterministic per request and per identifier domain.
@@ -297,9 +445,14 @@ class Suggestion(Strict):
     retest_case_ids: IdList
 
 
+T4_CONTRACT_REVISION = "V4-REF-SCOPE-1"
+
+
 class Suggestions(Strict):
-    suggestions: list[Suggestion] = Field(max_length=4)
-    limitations: StrList
+    # The actual T4 prompt and advertised grammar permit one suggestion.
+    # Historical stored results are not rewritten. New submissions enforce it.
+    suggestions: list[Suggestion] = Field(max_length=1)
+    limitations: Annotated[list[Short], Field(max_length=3)]
 
 
 class ImpactEntry(Strict):
@@ -332,16 +485,45 @@ def _schema(task: str, data: dict):
     return _TRACE_SCHEMAS[task] if task in _TRACE_SCHEMAS and data.get("trace_summary") else SCHEMAS[task]
 
 
+def _t4_reference_scope(data: dict) -> dict[str, tuple[str, ...]]:
+    """Actual visible T4 identifiers, in the retained wire row order.
+
+    The failed case alias is not necessarily an authorized retest. Derive
+    both grammar and validator scopes from the SAME rows after budgeting,
+    not from all previously allocated aliases or the selected case alone.
+    """
+    def ordered(name, key):
+        ids = []
+        for row in data.get(name, []):
+            if not isinstance(row, dict) or not isinstance(row.get(key), str) or not row[key]:
+                raise GatewayError("T4 所提供的引用格式无效。")
+            ids.append(row[key])
+        if len(ids) != len(set(ids)):
+            raise GatewayError("T4 所提供的引用重复，不接受存在歧义的输入。")
+        return tuple(ids)
+    return {"source_ref_id": ordered("source_refs", "ref_id"),
+            "evidence_ids": ordered("evidence", "id"),
+            "retest_case_ids": ordered("related_cases", "case_id")}
+
+
 def response_schema(task: str, reverse: dict[str, dict[str, str]], data: dict) -> dict:
     """Grammar constrains keys, types and known alias values; server validation
     still independently checks every reference and exact snippet match."""
     schema = _schema(task, data).model_json_schema()
+    t4_scope = _t4_reference_scope(data) if task == "T4" else {}
+    for name, allowed in t4_scope.items():
+        known = reverse.get(_OUTPUT_DOMAINS[name], {})
+        if (not set(allowed) <= set(known) or
+                len({known[alias] for alias in allowed}) != len(allowed)):
+            raise GatewayError("T4 可用引用与别名映射不一致，禁止派发。")
     def visit(node):
         if isinstance(node, dict):
             props = node.get("properties", {})
             for name, field in props.items():
                 domain = _OUTPUT_DOMAINS.get(name)
                 allowed = list(reverse.get(domain, {})) if domain else []
+                if name in t4_scope:
+                    allowed = list(t4_scope[name])
                 if domain is None:
                     continue
                 if field.get("type") == "array":
@@ -349,6 +531,12 @@ def response_schema(task: str, reverse: dict[str, dict[str, str]], data: dict) -
                         field["items"] = {"type": "string", "enum": allowed}
                     else:
                         field["maxItems"] = 0
+                    if name in t4_scope:
+                        # Cardinality and scope agree with strict validation.
+                        # Duplicate IDs are always rejected semantically.
+                        field["maxItems"] = min(field["maxItems"], len(allowed))
+                        if name == "evidence_ids":
+                            field["minItems"] = 1 if allowed else 0
                 elif allowed:
                     if "anyOf" in field:
                         field["anyOf"] = [{"type":"string","enum":allowed},{"type":"null"}]
@@ -409,6 +597,10 @@ def response_schema(task: str, reverse: dict[str, dict[str, str]], data: dict) -
     for name, limit in {"facts":1,"hypotheses":1,"suggestions":1,"impacts":3,"questions":3,"limitations":3}.items():
         if name in props:
             props[name]["maxItems"] = limit
+    if task == "T4" and (not t4_scope["source_ref_id"] or not t4_scope["evidence_ids"]):
+        # No executable or advisory source suggestion can be validated
+        # without a supplied candidate and observed failure evidence.
+        props["suggestions"]["maxItems"] = 0
     return schema
 
 
@@ -507,12 +699,12 @@ def validate_output(task: str, data: dict, content: str) -> dict:
             for row in result["hypotheses"]:
                 _refs(row["source_ref_ids"], allowed_sources)
         else:
-            cases = _ids(data.get("related_cases", []), "case_id")
+            scope = _t4_reference_scope(data)
             by_id = {row["ref_id"]: row for row in sources}
             for row in result["suggestions"]:
-                _refs([row["source_ref_id"]], allowed_sources, mandatory=True)
-                _refs(row["evidence_ids"], evidence, mandatory=True)
-                _refs(row["retest_case_ids"], cases)
+                _refs([row["source_ref_id"]], set(scope["source_ref_id"]), mandatory=True)
+                _refs(row["evidence_ids"], set(scope["evidence_ids"]), mandatory=True)
+                _refs(row["retest_case_ids"], set(scope["retest_case_ids"]))
                 before, after = row["before"], row["after"]
                 snippet = by_id[row["source_ref_id"]].get("snippet")
                 if before is not None and after is not None and before.strip() == after.strip():
@@ -544,16 +736,12 @@ class Response:
 
 async def request_local(settings: LocalSettings, task: str, data: dict, *, transport=None, on_parsing=None) -> Response:
     g = settings.gateway
-    # Revalidate in case constructed directly, e.g. test/mock, and prevent all
-    # local API calls from ever silently using the legacy remote provider path.
-    u = urlsplit(g.endpoint)
-    try:
-        local = (u.scheme == "http" and ipaddress.ip_address(u.hostname or "").is_loopback
-                 and u.port is not None and u.path == "/v1/chat/completions"
-                 and not u.username and not u.password and not u.query and not u.fragment)
-    except ValueError:
-        local = False
-    if not local or g.model != MODEL or not fits(task, data, settings.max_tokens):
+    # Prevent direct-constructed settings, public-only observations, or
+    # wrong-mode credentials from ever becoming an outbound local request.
+    if (settings.preview_only or settings.configuration_source not in (LEGACY_ENV,QWEN_ENV)
+            or (settings.configuration_source==QWEN_ENV and g.api_key!="")
+            or (settings.configuration_source==LEGACY_ENV and not g.api_key)
+            or not _valid_qwen_gateway(g) or not fits(task,data,settings.max_tokens)):
         raise GatewayError("模型配置或输入超出本地分析允许范围")
     compact, reverse = compact_payload(task, data)
     payload = {
@@ -565,25 +753,63 @@ async def request_local(settings: LocalSettings, task: str, data: dict, *, trans
         "max_tokens": settings.max_tokens,
         "reasoning_effort": "none", "temperature": 0, "stream": False,
     }
+    return await _request_chat(settings.gateway,task,data,compact,reverse,payload,
+                               transport=transport,on_parsing=on_parsing,label="本地模型")
+
+
+def api_payload(settings: APISettings, task: str, data: dict):
+    compact,reverse=compact_payload(task,data)
+    g=settings.gateway
+    payload={"model":g.model,
+             "messages":[{"role":"system","content":prompt(task,data)},
+                         {"role":"user","content":canonical(compact)}],
+             "response_format":{"type":"json_schema","json_schema":{"name":"shipready_"+task.lower(),
+                                "strict":True,"schema":response_schema(task,reverse,compact)}},
+             g.token_field:settings.max_tokens,"temperature":0,"stream":False}
+    return compact,reverse,payload
+
+
+async def request_api(settings: APISettings, task: str, data: dict, *, transport=None, on_parsing=None) -> Response:
+    g=settings.gateway
+    try:
+        suffix="/chat/completions"
+        if (settings.preview_only or settings.configuration_source not in (LEGACY_ENV,API_ENV) or not g.endpoint.endswith(suffix) or
+                _chat_endpoint(g.endpoint[:-len(suffix)],True)!=g.endpoint or
+                g.token_field not in ("max_tokens","max_completion_tokens") or
+                not 1<=g.timeout_s<=90 or not 64<=settings.max_tokens<=MAX_OUTPUT or
+                not g.api_key or any(ord(c)<33 or ord(c)>126 for c in g.api_key) or
+                not fits(task,data,settings.max_tokens)):
+            raise ValueError
+    except (ValueError,TypeError,GatewayError):
+        raise GatewayError("API 配置或输入超出允许范围；未回退其他模型。") from None
+    compact,reverse,payload=api_payload(settings,task,data)
+    # Single bounded request, no redirect, no retry and never a second provider.
+    return await _request_chat(g,task,data,compact,reverse,payload,
+                               transport=transport,on_parsing=on_parsing,label="API 模型")
+
+
+async def _request_chat(g,task,data,compact,reverse,payload,*,transport=None,on_parsing=None,label):
     began = time.monotonic()
+    headers={"Accept":"application/json"}
+    # Dedicated local Ollama sends neither a real remote API key nor a
+    # fabricated bearer credential. Legacy and generic API preserve auth.
+    if g.api_key:headers["Authorization"]=f"Bearer {g.api_key}"
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(g.timeout_s), follow_redirects=False,
-                                     trust_env=False, transport=transport,
-                                     headers={"Authorization": f"Bearer {g.api_key}",
-                                              "Accept": "application/json"}) as client:
+                                     trust_env=False, transport=transport,headers=headers) as client:
             async with asyncio.timeout(g.timeout_s):
                 async with client.stream("POST", g.endpoint, json=payload) as response:
                     if response.status_code != 200:
-                        raise GatewayError(f"本地模型返回 HTTP {response.status_code}")
+                        raise GatewayError(f"{label}返回 HTTP {response.status_code}")
                     body = bytearray()
                     async for chunk in response.aiter_bytes(8192):
                         body.extend(chunk)
                         if len(body) > _MAX_RESPONSE_BYTES:
                             raise GatewayError("模型返回超出允许大小")
     except (TimeoutError, httpx.TimeoutException):
-        raise GatewayError("本地模型推理超时") from None
+        raise GatewayError(f"{label}推理超时") from None
     except httpx.HTTPError:
-        raise GatewayError("本地模型连接失败") from None
+        raise GatewayError(f"{label}连接失败") from None
     parsed_start = time.monotonic()
     if on_parsing:
         on_parsing()

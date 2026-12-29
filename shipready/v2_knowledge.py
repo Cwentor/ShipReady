@@ -19,7 +19,7 @@ from .v2_common import connect, error, new_id, utc_now
 router = APIRouter()
 _ID = re.compile(r"req_[0-9a-f]{32}\Z")
 _REF = re.compile(r"(req_[0-9a-f]{32})@([1-9][0-9]{0,2})\Z")
-_FIELDS = {"revision", "title", "source", "expected", "scope", "conflicts", "unknowns"}
+_FIELDS = {"revision", "title", "source", "expected", "scope", "conflicts", "unknowns", "oracle_contract", "document_review"}
 _MAX_REQUIREMENTS = 300
 _MAX_VERSIONS = 100
 _MAX_JSON_BYTES = 128 * 1024
@@ -69,7 +69,7 @@ def _project(project_id: str, revision: str) -> dict:
 
 def _source(value: Any) -> dict:
     _check(isinstance(value, dict) and not set(value) - {
-        "document", "paragraph", "text", "start_line", "end_line", "format"
+        "document", "paragraph", "text", "start_line", "end_line", "format", "document_ref"
     }, "需求必须保存明确原文、出处和段落。", "source")
     out = {
         "document": _text(value.get("document"), "source.document", 300),
@@ -83,6 +83,9 @@ def _source(value: Any) -> dict:
         _check(type(start) is int and type(end) is int and 1 <= start <= end <= 100001,
                "原文行区间不正确。", "source.start_line")
         out["start_line"], out["end_line"] = start, end
+    if "document_ref" in value:
+        from .knowledge_documents import normalize_reference
+        out["document_ref"] = normalize_reference(value["document_ref"])
     return out
 
 
@@ -94,7 +97,18 @@ def _notes(value: Any, field: str) -> list[str]:
 def _definition(payload: Any) -> dict:
     _check(isinstance(payload, dict) and not set(payload) - _FIELDS, "需求包含未知字段。")
     _canonical(payload)
+    from .oracle_manifest import normalize_contract
+    contract = normalize_contract(payload.get("oracle_contract"))
+    review=payload.get("document_review")
+    if review is not None:
+        _check(isinstance(review,dict) and not set(review)-{"roles","conditions","limitations","exceptions","conflict_resolution"},
+               "文档审核元数据无效。","document_review")
+        review={**{k:_notes(review.get(k,[]),"document_review."+k) for k in ("roles","conditions","limitations","exceptions")},
+                **({"conflict_resolution":_text(review["conflict_resolution"],"document_review.conflict_resolution",3000)}
+                   if review.get("conflict_resolution") is not None else {})}
     return {
+        **({"document_review":review} if review is not None else {}),
+        **({"oracle_contract":contract} if contract is not None else {}),
         "revision": _text(payload.get("revision"), "revision", 128),
         "title": _text(payload.get("title"), "title", 200),
         "source": _source(payload.get("source")),
@@ -177,11 +191,20 @@ def validate_requirement_refs(project_id: str, refs: list) -> None:
         if table is None:
             error(409, "REQUIREMENT_NOT_APPROVED", "所引用的需求版本不存在或未人工批准。", "requirement_refs")
         for ident, version in explicit:
-            row = conn.execute("""SELECT review_state FROM v2_knowledge_requirements
+            row = conn.execute("""SELECT * FROM v2_knowledge_requirements
                 WHERE project_id=? AND requirement_id=? AND requirement_version=?""",
                 (project_id, ident, version)).fetchone()
             if row is None or row["review_state"] != "approved":
                 error(409, "REQUIREMENT_NOT_APPROVED", "所引用的需求版本不存在、不属于项目或未人工批准。", "requirement_refs")
+            rule=_view(row)
+            from .knowledge_documents import require_source
+            require_source(conn,project_id,rule["revision"],rule["source"])
+            if rule["source"].get("document_ref"):
+                active=conn.execute("""SELECT requirement_version,review_state FROM v2_knowledge_requirements
+                    WHERE project_id=? AND requirement_id=? AND revision=? AND review_state IN ('approved','retired')
+                    ORDER BY requirement_version DESC LIMIT 1""",(project_id,ident,rule["revision"])).fetchone()
+                if active is None or active["requirement_version"]!=version or active["review_state"]!="approved":
+                    error(409,"DOCUMENT_RULE_STALE","文档规则已有新确认版本；请重新关联。")
 
 
 def _load(conn, project_id: str, requirement_id: str, version: int | None = None):
@@ -205,6 +228,8 @@ def _view(row) -> dict:
 
 
 def _insert(conn, project_id: str, ident: str, version: int, definition: dict) -> dict:
+    from .knowledge_documents import require_source
+    require_source(conn,project_id,definition["revision"],definition["source"])
     conn.execute("INSERT INTO v2_knowledge_requirements VALUES (?,?,?,?,?,?, 'draft', ?,NULL)",
                  (project_id,ident,version,definition["revision"],_canonical(definition),_digest(definition),utc_now()))
     return _view(_load(conn,project_id,ident,version))
@@ -226,7 +251,10 @@ def get_requirement(project_id: str, requirement_id: str, requirement_version: i
     if requirement_version is not None:
         _version(requirement_version)
     with _db() as conn:
-        return _view(_load(conn,project_id,requirement_id,requirement_version))
+        out=_view(_load(conn,project_id,requirement_id,requirement_version))
+        from .knowledge_documents import rule_source_status
+        out["document_status"]=rule_source_status(conn,out)
+        return out
 
 
 def _project_exists(project_id: str) -> None:
@@ -255,6 +283,10 @@ def list_requirements(project_id: str, revision: str | None = None) -> list[dict
         output = []
         for item in current.values():
             active = reviewed.get((item["requirement_id"],item["revision"]))
+            from .knowledge_documents import rule_source_status
+            item["document_status"]=rule_source_status(conn,item)
+            if active and rule_source_status(conn,active) not in ("CURRENT","MANUAL"):
+                active=None
             item["current_approved_version"] = active["requirement_version"] if active and active["review_state"]=="approved" else None
             item["current_approved_reference"] = active["reference"] if active and active["review_state"]=="approved" else None
             output.append(item)
@@ -275,21 +307,35 @@ def revise_requirement(project_id: str, requirement_id: str, payload: dict) -> d
             error(409,"STALE_REQUIREMENT","需求已有更新版本，请刷新后再修改。","base_requirement_version")
         if base >= _MAX_VERSIONS:
             error(409,"REQUIREMENT_VERSION_LIMIT","需求达到版本上限。")
-        definition = _definition({**{k:old[k] for k in _FIELDS}, **{k:v for k,v in payload.items() if k in _FIELDS}})
+        definition = _definition({**{k:old[k] for k in _FIELDS if k in old}, **{k:v for k,v in payload.items() if k in _FIELDS}})
+        old_ref=old["source"].get("document_ref")
+        new_ref=definition["source"].get("document_ref")
+        if old_ref and (not new_ref or new_ref["document_id"]!=old_ref["document_id"]):
+            error(409,"DOCUMENT_REFERENCE_INVALID","已绑定原文的需求修订须保留同一文档的固定引用；其他文档请创建新规则。")
         return _insert(conn,project_id,requirement_id,base+1,definition)
 
 
 def review_requirement(project_id: str, requirement_id: str, payload: dict, state: str) -> dict:
-    _check(isinstance(payload,dict) and set(payload)=={"requirement_version"},
+    _check(isinstance(payload,dict) and "requirement_version" in payload and not set(payload)-{"requirement_version","approver_ref"},
            "必须明确确认或停用的需求版本。","requirement_version")
     version = _version(payload["requirement_version"])
     with _db() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         item = _view(_load(conn,project_id,requirement_id,version))
         current = item["review_state"]
+        from .knowledge_documents import require_source, conflict_hints
+        if state=="approved":
+            require_source(conn,project_id,item["revision"],item["source"])
+            if item["source"].get("document_ref") and conflict_hints(conn,project_id,item["revision"],item["source"]) and not (item.get("document_review") or {}).get("conflict_resolution"):
+                error(409,"DOCUMENT_CONFLICT_UNRESOLVED","存在可能冲突的明确许可或数值约束。须记录人工冲突解决说明并确认适用范围。")
         if current == state:
             return item
+        from .oracle_manifest import append_review_receipt, validate_contract_approval, approver_alias
+        reviewer = payload.get("approver_ref")
+        if item.get("oracle_contract"):
+            approver_alias(reviewer)
         if state == "approved":
+            validate_contract_approval(item,reviewer)
             if current == "retired":
                 error(409,"REQUIREMENT_RETIRED","已停用需求不可重新批准，请派生新版本。")
             if not item["expected"] or not item["scope"] or item["unknowns"] or item["conflicts"]:
@@ -304,9 +350,11 @@ def review_requirement(project_id: str, requirement_id: str, payload: dict, stat
                 error(409,"REQUIREMENT_NOT_APPROVED","仅已批准需求可停用；草稿不进入覆盖分母。")
         else:
             raise ValueError("Unsupported review transition")
+        recorded_at=utc_now()
+        append_review_receipt(conn,item,reviewer,state,recorded_at)
         conn.execute("""UPDATE v2_knowledge_requirements SET review_state=?,reviewed_at=?
             WHERE project_id=? AND requirement_id=? AND requirement_version=?""",
-            (state,utc_now(),project_id,requirement_id,version))
+            (state,recorded_at,project_id,requirement_id,version))
         return _view(_load(conn,project_id,requirement_id,version))
 
 
@@ -369,7 +417,8 @@ def _inventory(project_id: str, revision: str) -> list[dict]:
         latest = {}
         for row in rows:
             latest.setdefault(row["requirement_id"],_view(row))
-        return [item for item in latest.values() if item["review_state"]=="approved"]
+        from .knowledge_documents import rule_source_status
+        return [item for item in latest.values() if item["review_state"]=="approved" and rule_source_status(conn,item) in ("CURRENT","MANUAL")]
 
 
 def _refs(refs: Any) -> set[tuple[str,int]]:
@@ -442,7 +491,7 @@ def coverage(project_id: str, revision: str, run_id: str | None = None) -> dict:
     """Current business-rule inventory and actual evidence for an exact run."""
     from .v2_cases import list_cases
     from .v2_runs import get_run
-    _project(project_id,revision)
+    project = _project(project_id,revision)
     selection="NO_RUN_SELECTED"
     run=None
     if run_id is not None:
@@ -489,7 +538,17 @@ def coverage(project_id: str, revision: str, run_id: str | None = None) -> dict:
             "expected":requirement["expected"],"status":status,"reason":reason,"mapped_cases":mapped})
     counts={"approved_total":len(rows),"mapped_total":sum(bool(row["mapped_cases"]) for row in rows)}
     counts.update({status:sum(row["status"]==status for row in rows) for status in ("PASS","FAIL","NOT_TESTED","UNKNOWN")})
-    return {"project_id":project_id,"revision":revision,"run_id":run_id,"run_selection":selection,
+    from .verdict_ledger import coverage_progression, project_ledger, _valid_scope
+    from .oracle_manifest import freeze_run_oracles
+    if selection=="NO_RUN_SELECTED":
+        progression=coverage_progression(freeze_run_oracles(project,[]),mode="CURRENT_INVENTORY_PREVIEW")
+    elif selection=="EXPLICIT_RUN":
+        frozen=_valid_scope(run)
+        progression=coverage_progression(frozen,run.get("verdict_ledger") or project_ledger(run),
+            mode="FROZEN_RUN" if frozen else "LEGACY_UNCOLLECTED")
+    else:
+        progression=coverage_progression(None,mode="RUN_REVISION_MISMATCH")
+    return {"project_id":project_id,"revision":revision,"run_id":run_id,"run_selection":selection,"progression":progression,
             "run_revision":run["revision"] if run is not None else None,"run_status":run["status"] if run is not None else None,
             "counts":counts,"rows":rows,"limitations":[
                 "分母仅为所选项目版本已人工批准的显式业务规则，未登记需求不在分母。",
@@ -548,3 +607,51 @@ def paragraph_route(project_id:str,payload:dict=Body(...)) -> dict:
 @router.get("/knowledge/projects/{project_id}/coverage")
 def coverage_route(project_id:str,revision:str,run_id:str|None=None) -> dict:
     return coverage(project_id,revision,run_id)
+
+
+
+@router.post("/knowledge/projects/{project_id}/verdict-ledger/review",status_code=201)
+def verdict_review_route(project_id:str,payload:dict=Body(...)):
+    from .verdict_ledger import append_review
+    _check(isinstance(payload,dict) and set(payload)=={"revision","run_id","approver_ref"} and
+           all(isinstance(payload[k],str) and 0<len(payload[k])<=128 for k in payload),
+           "仅接受项目版本、运行标识及人工审批者别名，不接受调用者提交裁决。")
+    return append_review(project_id,payload["revision"],payload["run_id"],payload["approver_ref"])
+
+
+@router.get("/knowledge/projects/{project_id}/verdict-ledger/reviews")
+def verdict_review_history_route(project_id:str,revision:str,run_id:str):
+    from .verdict_ledger import list_reviews
+    return list_reviews(project_id,revision,run_id)
+
+@router.get("/knowledge/projects/{project_id}/verdict-ledger/reviews/{record_id}")
+def verdict_review_detail_route(project_id:str,record_id:str,revision:str,run_id:str):
+    from .verdict_ledger import review_detail
+    return review_detail(project_id,revision,run_id,record_id)
+
+
+# Additive local-only knowledge document endpoints. No network/model dispatch.
+@router.post("/knowledge/projects/{project_id}/documents/import",status_code=201)
+def documents_import_route(project_id:str,payload:dict=Body(...)):
+    from .knowledge_documents import import_documents
+    return import_documents(project_id,payload)
+
+@router.get("/knowledge/projects/{project_id}/documents")
+def documents_list_route(project_id:str,revision:str):
+    from .knowledge_documents import list_documents
+    return list_documents(project_id,revision)
+
+@router.get("/knowledge/projects/{project_id}/documents/search")
+def documents_search_route(project_id:str,revision:str,q:str,limit:int=30):
+    from .knowledge_documents import search_documents
+    return search_documents(project_id,revision,q,limit)
+
+@router.post("/knowledge/projects/{project_id}/documents/drafts",status_code=201)
+def documents_drafts_route(project_id:str,payload:dict=Body(...)):
+    from .knowledge_documents import create_document_drafts
+    return create_document_drafts(project_id,payload)
+
+@router.get("/knowledge/projects/{project_id}/documents/{document_id}")
+def documents_detail_route(project_id:str,document_id:str,version:int|None=None):
+    from .knowledge_documents import get_document
+    return get_document(project_id,document_id,version)

@@ -214,3 +214,6 @@ xxhash==4.1.0
     #   langsmith
 zstandard==0.26.0
     # via langsmith
+
+pypdf==7.4.2
+    # via -r requirements.txt

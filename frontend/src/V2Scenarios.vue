@@ -22,6 +22,34 @@ interface Preview {
   approved_requirement_count:number; approved_api_count:number; deduplicated:number; omitted:number
 }
 const props=defineProps<{project:ProjectRevision;runId?:string|null}>()
+interface ExplorationObservation {observation_id:string;kind:string;path:string;count:number;status:string;business_verdict:string}
+interface Exploration {
+  project_id:string; revision:string; content_digest:string; status:string; reason_code:string|null
+  selectable_paths:string[]; pages:unknown[]; forms:unknown[]; routes:unknown[]
+  runtime_pages:{path:string;status:string;form_count:number|null;anchor_count:number|null;button_count:number|null;links:string[];forms:{method:string;action_path:string|null;field_count:number;submit_executed:boolean}[]}[]
+  observations:ExplorationObservation[]; limitations:string[]
+  scope:{lane:string;model_calls:number;writes:boolean;paths:string[]}
+}
+const exploreRoute=computed(()=>v2Revision(props.project.project_id,props.project.revision)+'/exploration')
+const exploration=ref<Exploration>(),selectedPaths=ref<string[]>([]),exploreBusy=ref(false),exploreError=ref('')
+const exploreStates:Record<string,string>={READY:'可探索',OBSERVED:'已观察（非验收）',UNKNOWN:'证据不完整',BLOCKED:'受阻'}
+const phenomena:Record<string,string>={BROWSER_PAGE_ERROR:'页面运行异常',BROWSER_CONSOLE_ERROR:'控制台错误',SNAPSHOT_RESOURCE_MISSING:'快照缺少引用资源',POLICY_BLOCKED_REQUEST:'隔离策略拦截',RESOURCE_UNVERIFIED:'资源未核验',POPUP_BLOCKED:'新窗口被阻止',WEBSOCKET_BLOCKED:'WebSocket 被阻止'}
+let exploreToken=0
+async function explore(run=false){
+  if(exploreBusy.value||run&&!selectedPaths.value.length)return
+  const gen=++exploreToken
+  exploreBusy.value=true;exploreError.value=''
+  try{
+    const result=run?await write<Exploration>(exploreRoute.value,{paths:[...selectedPaths.value],confirm_readonly:true},'POST',65000):await read<Exploration>(exploreRoute.value)
+    if(gen!==exploreToken)return
+    if(result.project_id!==props.project.project_id||result.revision!==props.project.revision||result.content_digest!==props.project.content_digest||result.scope.writes!==false||result.scope.model_calls!==0)
+      throw new Error('探索结果的范围或策略不匹配。')
+    exploration.value=result
+    if(!run)selectedPaths.value=result.selectable_paths.slice(0,1)
+  }catch(e){if(gen===exploreToken)exploreError.value=errorText(e)}
+  finally{if(gen===exploreToken)exploreBusy.value=false}
+}
+
 const emit=defineEmits<{'draft-created':[CaseVersion]}>()
 const route=computed(()=>v2Revision(props.project.project_id,props.project.revision)+'/scenarios')
 const emptyCounts={DRAFT_READY:0,EXISTING_CASE:0,EXPLORATORY:0,BLOCKED:0,REGRESSION_SUGGESTED:0}
@@ -87,8 +115,9 @@ async function save(row:Scenario){
 watch(()=>[props.project.project_id,props.project.revision,runScope.value],()=>{
   ++token;preview.value=undefined;loading.value=false;writing.value=false
   failure.value='';notice.value='';filter.value='';confirmationId.value='';confirmed.value=false
+  ++exploreToken;exploreBusy.value=false;exploration.value=undefined;exploreError.value='';selectedPaths.value=[]
 })
-onUnmounted(()=>{++token})
+onUnmounted(()=>{++token;++exploreToken})
 </script>
 
 <template>
@@ -98,12 +127,49 @@ onUnmounted(()=>{++token})
    <button type="button" class="button button-main" :disabled="loading||writing" @click="load()">{{loading?'预览生成中…':'生成场景预览'}}</button>
   </div>
   <p class="v2-notice">依据当前快照、已批准需求和接口目录生成候选。仅本地预览，不调用模型、不运行目标；保存只创建待审草稿。</p>
+  <div class="v2-scenario-item" data-testid="v2-readonly-exploration">
+   <h3>无需文档 · 只读探索</h3>
+   <p>先识别页面、表单和路由，再选定快照页面观察运行异常。不填表、不提交、不访问真实服务，不调用模型。没有业务预期时不判定业务通过或失败。</p>
+   <button class="button" type="button" :disabled="exploreBusy" @click="explore(false)">发现可探索范围</button>
+   <p v-if="exploreError" role="alert" class="v2-error">{{exploreError}}</p>
+   <p v-if="exploreBusy" role="status">正在核对范围或使用严格离线浏览器观察…</p>
+   <template v-if="exploration">
+    <p role="status">{{exploreStates[exploration.status]||exploration.status}} · 静态页面 {{exploration.pages.length}} / 表单 {{exploration.forms.length}} / 接口路由 {{exploration.routes.length}}</p>
+    <p v-if="!exploration.selectable_paths.length" class="v2-notice">当前目标不具备离线快照执行条件。实际服务的登录、创建、刷新、重登、权限和独立回读须在单独合格的隔离环境中执行；本次没有运行服务。</p>
+    <template v-else>
+     <fieldset>
+      <legend>本次只读页面范围（最多 5 页）</legend>
+      <label class="v2-explore-path" v-for="path in exploration.selectable_paths" :key="path">
+       <input type="checkbox" v-model="selectedPaths" :value="path" :disabled="exploreBusy||(!selectedPaths.includes(path)&&selectedPaths.length>=5)"> {{path}}
+      </label>
+     </fieldset>
+     <button class="button button-main" type="button" :disabled="exploreBusy||!selectedPaths.length" @click="explore(true)">执行选定快照页只读探索</button>
+    </template>
+    <div v-if="exploration.runtime_pages.length">
+     <h4>本次浏览器观察</h4>
+     <p v-if="!exploration.observations.length">本次有限窗口未记录异常现象；不能证明没有缺陷。</p>
+     <ul v-else class="v2-scenario-list" aria-label="观察现象">
+      <li v-for="row in exploration.observations" :key="row.observation_id" class="v2-wrap">
+       {{phenomena[row.kind]||row.kind}} · {{row.path}} · {{row.count}} 次
+       <span class="v2-badge">已观察，业务结论未知</span>
+       <small>复现：打开该快照页面；检查同类运行现象。</small>
+      </li>
+     </ul>
+     <details v-for="page in exploration.runtime_pages" :key="page.path">
+      <summary>{{page.path}} · {{exploreStates[page.status]||page.status}} · 表单 {{page.form_count??'未知'}} / 按钮 {{page.button_count??'未知'}}</summary>
+      <ul class="v2-scenario-list"><li v-for="(form,i) in page.forms" :key="i">表单 {{form.method}} {{form.action_path||'路径未知'}}，字段 {{form.field_count}}，未提交</li></ul>
+      <p v-if="page.links.length">发现同源路径（未跟随）：{{page.links.join('、')}}</p>
+     </details>
+    </div>
+    <details><summary>探索范围与局限</summary><ul class="v2-scenario-list"><li v-for="text in exploration.limitations" :key="text">{{text}}</li></ul></details>
+   </template>
+  </div>
   <p v-if="runScope" class="v2-muted v2-wrap">同时核对选定运行 {{short(runScope)}} 的证据。历史实测值不会成为后续预期。</p>
   <p v-if="failure" role="alert" class="v2-notice v2-error">{{failure}}</p>
   <p v-if="notice" role="status" class="v2-notice">{{notice}}</p>
   <details>
    <summary>如何提供可生成草稿的独立样例</summary>
-   <p class="v2-muted">在知识库的独立预期字段使用此 JSON 形状。由规范或人工给出真值，填写来源和范围后再批准。替换定位和预期，请勿复制页面实际结果。</p>
+   <p class="v2-muted">在知识库的独立预期字段使用此 JSON 形状。由规范或人工给出真值，填写来源和范围后再批准。替换定位和预期，请勿复制页面实际结果。重复写入业务不变量若要求独立服务回读，将保持受阻，不能用页面或 HTTP 成功替代。</p>
    <pre class="v2-scenario-json">{{example}}</pre>
   </details>
   <template v-if="preview">
@@ -174,5 +240,6 @@ onUnmounted(()=>{++token})
 .v2-scenario-list {margin:.45rem 0;padding-inline-start:1.5rem;overflow-wrap:anywhere}
 .v2-scenario-json {white-space:pre-wrap;overflow-wrap:anywhere;font-size:.88rem;padding:.6rem;border-radius:.4rem;background:#7287a214;max-width:100%}
 .v2-scenario-counts {flex-wrap:wrap;gap:.4rem;margin:.55rem 0}
+.v2-explore-path {display:block;overflow-wrap:anywhere;margin:.3rem 0}
 .v2-scenario-filter,.v2-scenario-confirm {display:block;margin:.55rem 0}
 </style>

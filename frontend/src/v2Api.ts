@@ -107,10 +107,29 @@ export interface RunCase {
   limitation?: string; evidence_ids?: string[]; requirement_refs?: unknown[]
 }
 export interface RunEvent { seq: number; type: string; ts: string; message: string; status?: string }
+export interface ExecutionPlan {
+  schema: string; project_id: string; revision: string; case_id: string; case_version: number
+  target_digest: string; policy_digest: string; plan_digest: string; lane: string; trigger_kind: string
+  role_ref?: string | null; allowed_origin_ids: string[]; state_scope: string; expires_at: string
+  block_reason?: string | null; readiness: string; trigger_observed: boolean; owner_executor_verified: boolean
+}
+export interface VerdictEntry {
+  case_id: string; case_version: number; assertion_id: string; requirement_id?: string | null
+  execution_status: string; assertion_status: string; evidence_status: string; reason_code: string
+}
+export interface VerdictLedger {
+  schema: string; status: string; entries: VerdictEntry[]; scope_digest?: string; limitations?: string[]
+}
+export interface OwnerOperationLedger {
+  schema: string; status: string; reason_code: string; evidence_status?: string
+  recorded_status?: string | null; case_id?: string; case_version?: number
+}
 export interface Run {
   run_id: string; project_id: string; revision: string; functional_status: string; status: string
   created_at: string; finished_at?: string | null; recorded_status?: string; source_binding?: string
   cases: RunCase[]; observations: Observation[]; evidence: Evidence[]; events: RunEvent[]; planned_cases?: RunCase[]
+  execution_plans?: ExecutionPlan[]; verdict_ledger?: VerdictLedger
+  owner_operation_ledger?: OwnerOperationLedger
 }
 export interface SourceRef {
   ref_id: string; path: string; symbol: string; start_line: number; end_line: number
@@ -132,6 +151,32 @@ export interface Impact {
   affected_features: ImpactFeature[]; recommended_case_ids: string[]; recommended_case_versions?: Record<string,number>; unknowns: string[]
   expand_regression: boolean; limitations: string[]
 }
+export interface ProblemImpactPath {
+  id:string
+  changed_object:{kind?:string;name?:string;ref_id?:string;path?:string;symbol?:string;line?:number}
+  relation:{kind?:string;relationship?:string;steps?:{edge_id?:string;kind?:string;from?:unknown;to?:unknown;usage?:{path?:string;symbol?:string;line?:number};basis?:string}[]}
+  usage?:{ref_id?:string;path?:string;symbol?:string;line?:number}
+  behavior?:{kind?:string;target_id?:string;description?:string}
+  regression_case_versions:Record<string,number>
+  regression_scope?:string; basis?:string; confidence?:string; unknown_reason?:string|null
+}
+export interface ProblemCard {
+  problem_id:string; project_id:string; revision:string;run_id:string;case_id:string;case_version:number
+  assertion_id?:string|null;observation_id?:string|null;title:string;status_group:'CONFIRMED'|'OBSERVED'|'BLOCKED'|'UNVERIFIED';status:string
+  verification_status?:string;recorded_status?:string;expected?:unknown;actual?:unknown;difference?:unknown
+  steps?:unknown[];observed_facts?:unknown[]
+  evidence:{evidence_id:string;kind:string;downloadable:boolean}[]
+  source_candidates:(SourceRef & {candidate_only:boolean;source_binding?:string})[]
+  impact_paths:ProblemImpactPath[]
+  unverified_dimensions:{dimension:string;status:string;reason:string}[]
+  inferences:Record<string,unknown>[];suggestions:Record<string,unknown>[]
+  regression:{precise_case_versions:Record<string,number>;expanded_case_versions:Record<string,number>;auto_execute:false}
+  retest:Record<string,unknown>;observed_comparison?:{status:string;current_run_id:string;current_revision:string;baseline_status:string;current_status:string;expected:unknown;baseline_actual:unknown;current_actual:unknown;limitation:string}|null;limitations:string[];auto_apply:false;runtime_root_cause_confirmed:false
+}
+export interface ProblemCards {
+  schema:string;project_id:string;revision:string;run_id:string;run_status:string;status:string
+  analysis_loaded:boolean;cards:ProblemCard[];counts:Record<string,number>;limitations:string[];model_calls:number
+}
 export interface Comparison {
   status: string; counts: Record<string, number>
   cases: { case_id: string; title: string; classification: string; reason: string; baseline_status?: string; current_status?: string; baseline_observations: Observation[]; current_observations: Observation[] }[]
@@ -139,11 +184,11 @@ export interface Comparison {
 export interface Auth { sol_enabled?: boolean; sol_agent_enabled?:boolean; project_id: string; authorized: boolean; allowed_fields: string[]; model: string; local_only: boolean }
 export type AnalysisTask = 'T1' | 'T2' | 'T3' | 'T4' | 'T5'
 export interface AnalysisRequest {
-  provider?: "sol" | "local" | "sol_agent"; cloud_consent?: boolean; include_runtime_trace?:boolean
+  provider?: "sol" | "local" | "sol_agent" | "api"; cloud_consent?: boolean; include_runtime_trace?:boolean
   project_id: string; revision: string; task: AnalysisTask; run_id?: string; case_id?: string
   requirements?: string; rules?: unknown[]; targets?: unknown[]; related_job_id?: string; preview_digest?: string
 }
-export interface AnalysisPreview { model_input?: unknown; status: string; authorized: boolean; input?: unknown; enabled?:boolean; cloud_consent?:boolean; wire_digest?:string; trace_status?:string; trace_summary?:unknown; input_bytes: number; preview_digest: string; omissions: string[]; limitations: string[]; model: string }
+export interface AnalysisPreview { route_blocked?:boolean;requires_cloud_consent?:boolean;model_profile?:unknown;cost?:{max_output_tokens?:number;timeout_s?:number;estimated_amount?:number|null;currency?:string|null;note?:string};model_input?: unknown; status: string; authorized: boolean; input?: unknown; enabled?:boolean; cloud_consent?:boolean; wire_digest?:string; trace_status?:string; trace_summary?:unknown; input_bytes: number; preview_digest: string; omissions: string[]; limitations: string[]; model: string }
 export interface Advice {
   job_id: string; project_id: string; revision: string; task: AnalysisTask; run_id?: string; case_id?: string
   status: string; phase: string; model: string; created_at?: string; calls: number|null; cached: boolean; provider?:string; worker_submission_received?:boolean; model_verified?:boolean; platform_model_calls?:number; duration_ms?: number | null

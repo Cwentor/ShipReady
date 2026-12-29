@@ -12,4 +12,17 @@ if [[ -z "$launcher_python" ]]; then
     exit 1
   fi
 fi
-exec "$launcher_python" -m scripts.launch "$@"
+# Public launch defaults to isolated, anonymous synthetic demo. The internal
+# Python module keeps its legacy programmatic CLI for existing QA scripts.
+personal=false
+explicit=false
+forward=()
+for arg in "$@"; do
+  case "$arg" in
+    --personal) personal=true ;;
+    --demo|--setup-only|--rebuild|-h|--help|--internal-*) explicit=true; forward+=("$arg") ;;
+    *) forward+=("$arg") ;;
+  esac
+done
+if [[ "$personal" == false && "$explicit" == false ]]; then forward+=(--demo); fi
+exec "$launcher_python" -m scripts.launch "${forward[@]}"

@@ -9,7 +9,7 @@ const projectId = ref('')
 const existing = ref<CaseVersion>()
 const title = ref('')
 const refs = ref('')
-const requirementOptions=ref<{reference:string;title:string;review_state:string;current_approved_reference?:string}[]>([])
+const requirementOptions=ref<{reference:string;title:string;review_state:string;current_approved_reference?:string;document_status?:string}[]>([])
 const chosenReference=ref(''), requirementsError=ref('')
 let openToken=0
 const oracle = ref('')
@@ -98,7 +98,14 @@ function loadRefs(raw:string):CaseDefinition['requirement_refs'] {
 }
 function appendReference(reference=chosenReference.value){
  if(!reference)return
- try{const current=loadRefs(refs.value);if(!current.some(r=>r===reference))current.push(reference);refs.value=current.every(r=>typeof r==='string')?current.join('\n'):JSON.stringify(current,null,2);chosenReference.value=''}catch(e){error.value=errorText(e)}
+ try{let current=loadRefs(refs.value)
+  if(oracle.value.trim().startsWith('{')){
+   const source=JSON.parse(oracle.value)
+   if(source?.kind==='document_boundary_draft'&&typeof source.reference==='string'&&source.reference.split('@')[0]===reference.split('@')[0]){
+    current=current.filter(r=>typeof r!=='string'||r.split('@')[0]!==reference.split('@')[0]);source.reference=reference;oracle.value=JSON.stringify(source,null,2)
+   }
+  }
+  if(!current.some(r=>r===reference))current.push(reference);refs.value=current.every(r=>typeof r==='string')?current.join('\n'):JSON.stringify(current,null,2);chosenReference.value=''}catch(e){error.value=errorText(e)}
 }
 async function open(id:string,row?:CaseDefinition|CaseVersion,edit=false,revision='',initialReference='',initialTitle='',serviceAuthorized=false) {
  const token=++openToken;requirementOptions.value=[];chosenReference.value='';requirementsError.value=''
@@ -123,7 +130,7 @@ async function open(id:string,row?:CaseDefinition|CaseVersion,edit=false,revisio
  await nextTick();dialog.value?.showModal()
  if(revision)try{
   const list=await read<typeof requirementOptions.value>(v2+'/knowledge/projects/'+encodeURIComponent(id)+'/requirements'+query({revision}))
-  if(token===openToken)requirementOptions.value=list.filter(r=>r.review_state==='approved'||r.current_approved_reference).map(r=>({...r,reference:r.current_approved_reference||r.reference}))
+  if(token===openToken)requirementOptions.value=list.filter(r=>(r.review_state==='approved'||r.current_approved_reference)&&(!r.document_status||['CURRENT','MANUAL'].includes(r.document_status))).map(r=>({...r,reference:r.current_approved_reference||r.reference}))
  }catch(e){if(token===openToken)requirementsError.value=errorText(e)}
 }
 function buildPolicy():unknown {

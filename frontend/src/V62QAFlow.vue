@@ -1,0 +1,79 @@
+<script setup lang="ts">
+import { computed,onMounted,onUnmounted,ref,watch } from 'vue'
+import V62Requirements from './V62Requirements.vue'
+import { active,errorText,query,read,statusLabel,v2,v2Case,v2Run,write } from './v2Api'
+import type { CaseDefinition,CaseVersion,ProjectRevision,Run } from './v2Api'
+const props=defineProps<{mode:string;project?:ProjectRevision}>()
+const emit=defineEmits<{advanced:[caseId?:string]}>()
+type Point={point_id:string;title:string;text:string;action_kind?:string;action_text?:string;expected_text?:string;review_status:string;issues?:string[];doc_ref?:Record<string,unknown>}
+type Draft={point_id:string;category:string;definition:CaseDefinition;locator_refs?:unknown[];doc_ref?:Record<string,unknown>;requires_approval:boolean}
+type PointResponse={project_id:string;revision:string;points:Point[];counts?:Record<string,unknown>}
+type DraftResponse={project_id:string;revision:string;drafts:Draft[];pending:{point_id:string;reason:string}[];counts?:Record<string,unknown>}
+type DemoCase={point_id:string;title:string;category:string;definition?:CaseDefinition;gold_match?:boolean;case_id?:string;case_version?:number;review_state?:string}
+type Metric={numerator:number;denominator:number;percent:number|null}
+type DemoReport={schema:string;stage:string;message?:string;project_id?:string;revision?:string;documents?:{filename:string;document_id:string;version:number}[];points?:Point[];counts?:{documents:number;functional_points:number;generated_cases:number;pending_points:number;approved_cases:number};cases?:DemoCase[];execution?:{run_id?:string;status?:string;case_results?:{case_id:string;case_version:number;status:string;observations?:unknown[];evidence?:unknown[]}[];observations?:unknown[];evidence?:unknown[]};evaluation?:{basis?:string;expected_points?:number;eligible_points?:number;generation_accuracy?:Metric;requirement_coverage?:Metric;eligible_coverage?:Metric};model_calls:number;target:string;run_attempts?:number;max_run_attempts?:number;can_rerun?:boolean}
+const demo=computed(()=>props.mode==='demo'), busy=ref(false), notice=ref(''), error=ref(''), demoResult=ref<DemoReport>()
+const selectedDoc=ref<{id:string;version:number}>(),points=ref<Point[]>([]),drafts=ref<Draft[]>([]),pending=ref<DraftResponse['pending']>([])
+const saved=ref<Record<string,CaseVersion>>({}), approved=ref<Record<string,CaseVersion>>({}), run=ref<Run>()
+let generation=0,timer:ReturnType<typeof setInterval>|undefined
+const base=computed(()=>props.project?'/api/v6/projects/'+encodeURIComponent(props.project.project_id)+'/revisions/'+encodeURIComponent(props.project.revision):'')
+const args=()=>selectedDoc.value?query({document_id:selectedDoc.value.id,version:String(selectedDoc.value.version)}):''
+const scopeOk=(p:{project_id:string;revision:string},expected=props.project)=>!!expected&&p.project_id===expected.project_id&&p.revision===expected.revision
+const label=(value:unknown)=>typeof value==='string'?value:JSON.stringify(value??'')
+const metric=(m?:Metric)=>m&&Number.isInteger(m.numerator)&&Number.isInteger(m.denominator)&&m.denominator>0?`${m.numerator}/${m.denominator} (${m.percent==null?'未知':m.percent.toFixed(1)+'%'})`:'未评估'
+const draftKey=(d:Draft)=>d.point_id+'|'+d.category+'|'+d.definition.title
+const visibleDrafts=computed(()=>drafts.value)
+const sameRun=(r:Run)=>scopeOk(r)&&r.run_id===run.value?.run_id
+function reset(){++generation;points.value=[];drafts.value=[];pending.value=[];saved.value={};approved.value={};run.value=undefined;selectedDoc.value=undefined;error.value='';notice.value='';busy.value=false}
+watch(()=>[props.mode,props.project?.project_id,props.project?.revision],()=>{if(!demo.value)reset()})
+async function extract(id?:string,version?:number){if(!base.value||busy.value)return;reset();if(id&&version)selectedDoc.value={id,version};const token=generation;busy.value=true
+ try{const result=await read<PointResponse>(base.value+'/functional-points'+args());if(token!==generation)return;if(!scopeOk(result)||!Array.isArray(result.points))throw new Error('功能点与当前项目版本不一致');points.value=result.points;notice.value=`已提取 ${points.value.length} 个功能点或需要确认的条目。`}
+ catch(e){if(token===generation)error.value=errorText(e)}finally{if(token===generation)busy.value=false}}
+function imported(rows:{document_id:string;version:number}[]){const first=rows[0];if(first)void extract(first.document_id,first.version)}
+async function generate(){if(!base.value||busy.value)return;const token=generation;busy.value=true;error.value='';notice.value='';drafts.value=[];pending.value=[];saved.value={};approved.value={};run.value=undefined
+ try{const result=await read<DraftResponse>(base.value+'/ui-drafts'+args());if(token!==generation)return;if(!scopeOk(result)||!Array.isArray(result.drafts)||!Array.isArray(result.pending)||!result.drafts.every(d=>d.requires_approval===true&&d.definition?.project_id===props.project?.project_id))throw new Error('用例未与当前项目或人工批准要求匹配');drafts.value=result.drafts;pending.value=result.pending;notice.value=`已生成 ${drafts.value.length} 条草稿；${pending.value.length} 个条目暂不能自动生成。`}
+ catch(e){if(token===generation)error.value=errorText(e)}finally{if(token===generation)busy.value=false}}
+async function save(d:Draft){if(!props.project||busy.value)return;const token=generation,key=draftKey(d);busy.value=true;error.value=''
+ try{const row=await write<CaseVersion>(v2+'/cases',d.definition);if(token!==generation)return;if(row.project_id!==props.project.project_id||row.review_state!=='draft')throw new Error('保存结果未核验');saved.value={...saved.value,[key]:row};notice.value='草稿已保存，尚未批准或执行。'}catch(e){if(token===generation)error.value=errorText(e)}finally{if(token===generation)busy.value=false}}
+async function approve(d:Draft){const key=draftKey(d),row=saved.value[key];if(!row||busy.value||!window.confirm('我已核对需求原文、操作及独立预期，批准此固定用例版本用于隔离测试。'))return;busy.value=true;const token=generation;error.value=''
+ try{const result=await write<CaseVersion>(v2Case(row.case_id)+'/approve',{case_version:row.case_version});if(token!==generation)return;if(result.project_id!==props.project?.project_id||result.case_id!==row.case_id||result.case_version!==row.case_version||result.review_state!=='approved')throw new Error('批准结果未核验');approved.value={...approved.value,[key]:result};notice.value='固定用例已人工批准。'}catch(e){if(token===generation)error.value=errorText(e)}finally{if(token===generation)busy.value=false}}
+async function execute(){const p=props.project,rows=Object.values(approved.value);if(!p||p.mode!=='static'||!p.can_run||busy.value||!rows.length||rows.length>30||!window.confirm('仅执行已批准的固定用例，目标是当前已导入的隔离静态页面。不执行任意工程命令。'))return;const token=generation;busy.value=true;error.value=''
+ try{const result=await write<Run>(v2+'/runs',{project_id:p.project_id,revision:p.revision,case_ids:rows.map(r=>r.case_id),case_versions:Object.fromEntries(rows.map(r=>[r.case_id,r.case_version]))});if(token!==generation)return;if(!scopeOk(result,p))throw new Error('运行记录范围不一致');run.value=result;notice.value='已提交真实运行，结果以运行记录为准。'}catch(e){if(token===generation)error.value=errorText(e)}finally{if(token===generation)busy.value=false}}
+async function pollRun(){const r=run.value;if(!r||!active(r.status)||busy.value)return;try{const result=await read<Run>(v2Run(r.run_id));if(sameRun(result))run.value=result}catch{/* keep last verified state */}}
+function acceptDemo(result:DemoReport){if(result.schema!=='shipready.v62.demo-qa-flow/v1'||result.model_calls!==0||result.target!=='fixed_synthetic_static'||!['IDLE','PREPARING','QUEUED','RUNNING','COMPLETE','BLOCKED'].includes(result.stage))throw new Error('演示结果尚未核验');demoResult.value=result}
+async function demoStatus(){if(!demo.value||busy.value)return;try{acceptDemo(await read<DemoReport>('/api/v6/demo/qa-flow/status'))}catch(e){error.value=errorText(e)}}
+async function demoStart(){if(!demo.value||busy.value)return;busy.value=true;error.value='';try{acceptDemo(await write<DemoReport>('/api/v6/demo/qa-flow/run',{},'POST',60000));notice.value='合成演示已开始，等待真实浏览器执行记录。'}catch(e){error.value=errorText(e)}finally{busy.value=false}}
+function evidenceHref(runId:string,id:string){return /^[A-Za-z0-9_-]{1,160}$/.test(runId)&&/^[A-Za-z0-9_-]{1,160}$/.test(id)?v2Run(runId)+'/evidence/'+encodeURIComponent(id):undefined}
+onMounted(()=>{if(demo.value)void demoStatus();timer=setInterval(()=>{if(demo.value){if(demoResult.value?.stage==='RUNNING'||demoResult.value?.stage==='QUEUED'||demoResult.value?.stage==='PREPARING')void demoStatus()}else void pollRun()},1500)})
+onUnmounted(()=>{++generation;if(timer)clearInterval(timer)})
+</script>
+<template>
+ <section class="v6-panel qa-flow" aria-label="需求到自动测试">
+  <header><div><h2>需求到自动测试</h2><p>导入需求 → 提取功能点 → 生成 UI 用例 → Playwright 实际执行 → 评估覆盖与准确率。</p></div><span v-if="demo" class="demo-badge">合成数据 · 免登录 · 不调用 AI</span></header>
+  <p v-if="error" role="alert" class="qa-error">{{error}}</p><p v-if="notice" role="status" class="qa-notice">{{notice}}</p>
+  <template v-if="demo">
+   <p>内置项目、需求和独立真值均为合成数据。用例实际执行结果与用例生成质量是不同的指标。</p>
+   <button class="v6-button v6-primary" type="button" :disabled="busy||demoResult?.stage==='RUNNING'||demoResult?.stage==='QUEUED'||demoResult?.stage==='PREPARING'||(demoResult?.stage!=='IDLE'&&demoResult?.can_rerun===false)" @click="demoStart">{{busy?'正在准备…':demoResult?.stage==='COMPLETE'?'再次实际执行':'一键演示完整自动测试'}}</button>
+   <button class="v6-button" type="button" :disabled="busy" @click="demoStatus">刷新结果</button>
+   <div v-if="demoResult" class="qa-facts"><b>当前状态：{{demoResult.stage}}</b><p>{{demoResult.message}}</p><small v-if="demoResult.run_attempts!==undefined">已尝试 {{demoResult.run_attempts}} / {{demoResult.max_run_attempts}} 次；保留历史运行记录。</small><div v-if="demoResult.counts" class="qa-grid"><div><strong>{{demoResult.counts.documents}}</strong>需求文档</div><div><strong>{{demoResult.counts.functional_points}}</strong>功能点</div><div><strong>{{demoResult.counts.generated_cases}}</strong>生成用例</div><div><strong>{{demoResult.counts.pending_points}}</strong>待确认</div></div></div>
+   <template v-if="demoResult?.documents?.length"><h3>1. 真实导入需求</h3><p v-for="d in demoResult.documents" :key="d.document_id">{{d.filename}} · 版本 {{d.version}}</p></template>
+   <template v-if="demoResult?.points?.length"><h3>2. 自动提取功能点</h3><article v-for="p in demoResult.points" :key="p.point_id" class="qa-row"><b>{{p.title}}</b><p>{{p.text}}</p><small>{{p.review_status==='NEEDS_REVIEW'?'待人工确认':'已提取明确需求'}}</small><p v-if="p.expected_text">独立预期：{{p.expected_text}}</p></article></template>
+   <template v-if="demoResult?.cases?.length"><h3>3. 自动生成 UI 用例</h3><article v-for="c in demoResult.cases" :key="c.point_id+c.title" class="qa-row"><b>{{c.title}}</b><small>独立真值核对：{{c.gold_match?'匹配':'未匹配或待核对'}}</small><details v-if="c.definition"><summary>查看操作和预期</summary><pre>{{JSON.stringify({steps:c.definition.steps,assertions:c.definition.assertions},null,2)}}</pre></details></article></template>
+   <template v-if="demoResult?.execution?.run_id"><h3>4. Playwright 运行记录</h3><p>实际状态：{{demoResult.execution.status||'等待结果'}}</p><article v-for="r in demoResult.execution.case_results||[]" :key="r.case_id" class="qa-row"><b>{{demoResult.cases?.find(c=>c.case_id===r.case_id)?.title||r.case_id}}</b><span>{{statusLabel(r.status)}}</span><details v-if="r.observations?.length"><summary>查看实际观察</summary><pre>{{JSON.stringify(r.observations,null,2)}}</pre></details></article><article v-for="(o,i) in (demoResult.execution.observations||[]) as any[]" :key="i" class="qa-row"><b>实际断言：{{statusLabel(o.status)}} </b><p>独立预期：{{label(o.expected)}}　实际：{{label(o.actual)}}</p><details><summary>查看记录</summary><pre>{{JSON.stringify(o,null,2)}}</pre></details></article><template v-for="e in (demoResult.execution.evidence||[]) as any[]" :key="e.evidence_id"><a v-if="evidenceHref(demoResult.execution.run_id,e.evidence_id)" :href="evidenceHref(demoResult.execution.run_id,e.evidence_id)" target="_blank" rel="noopener">查看证据 {{e.kind||'文件'}}</a></template></template>
+   <template v-if="demoResult?.evaluation"><h3>5. 生成质量（固定合成独立真值）</h3><div class="qa-grid"><div><strong>{{metric(demoResult.evaluation.generation_accuracy)}}</strong>生成用例准确率</div><div><strong>{{metric(demoResult.evaluation.requirement_coverage)}}</strong>全部需求覆盖</div><div><strong>{{metric(demoResult.evaluation.eligible_coverage)}}</strong>明确可执行需求覆盖</div></div><p>以上只衡量本演示样本的生成质量，不代表整体项目质量，也不把运行通过率当作准确率。</p></template>
+  </template>
+  <template v-else-if="project">
+   <V62Requirements :project="project" @analyze="extract" @imported="imported"/>
+   <div class="qa-actions"><button class="v6-button" :disabled="busy" @click="extract()">提取全部当前需求功能点</button><button class="v6-button v6-primary" :disabled="busy||!points.length" @click="generate">生成 UI 用例草稿</button></div>
+   <h3 v-if="points.length">自动提取（{{points.length}} 项）</h3><article v-for="p in points" :key="p.point_id" class="qa-row"><b>{{p.title}}</b><small>{{p.review_status==='NEEDS_REVIEW'?'待确认':'明确需求'}}</small><p>{{p.text}}</p><p v-if="p.expected_text">独立预期：{{p.expected_text}}</p><p v-if="p.issues?.length">{{p.issues.join('；')}}</p></article>
+   <h3 v-if="drafts.length||pending.length">自动生成的用例草稿</h3><article v-for="d in visibleDrafts" :key="draftKey(d)" class="qa-row"><b>{{d.definition.title}}</b><p>{{d.definition.steps.map(s=>s.action+' '+label(s.target||'')).join(' → ')}}</p><p>独立断言：{{d.definition.assertions.map(a=>label(a.expected)).join('；')}}</p><details><summary>完整操作与预期</summary><pre>{{JSON.stringify({steps:d.definition.steps,assertions:d.definition.assertions},null,2)}}</pre></details><div class="qa-actions"><button v-if="!saved[draftKey(d)]" class="v6-button" :disabled="busy" @click="save(d)">保存草稿</button><button v-else-if="!approved[draftKey(d)]" class="v6-button" :disabled="busy" @click="approve(d)">核对并批准</button><span v-else>已批准</span></div></article>
+   <article v-for="p in pending" :key="p.point_id" class="qa-row">暂不能自动生成：{{p.reason}}</article>
+   <template v-if="drafts.length||pending.length"><p>当前功能点生成覆盖：{{new Set(drafts.map(d=>d.point_id)).size}} / {{points.length}}。准确率需独立人工真值评估，当前未评估。</p><button class="v6-button v6-primary" :disabled="busy||project.mode!=='static'||!project.can_run||!Object.keys(approved).length||active(run?.status)" @click="execute">Playwright 执行已批准用例</button><p v-if="project.mode!=='static'||!project.can_run">当前版本还不是可运行的隔离静态页面。请在专业工作台登记和审核可测试目标。</p><button class="v6-button" @click="emit('advanced')">专业工作台：审核及执行历史用例</button></template>
+   <template v-if="run"><h3>真实运行：{{statusLabel(run.functional_status||run.status)}}</h3><p>运行编号：{{run.run_id}}</p><article v-for="o in run.observations" :key="o.assertion_id" class="qa-row"><b>{{statusLabel(o.status)}}</b><pre>{{JSON.stringify(o,null,2)}}</pre></article><template v-for="e in run.evidence" :key="e.evidence_id"><a v-if="evidenceHref(run.run_id,e.evidence_id)" :href="evidenceHref(run.run_id,e.evidence_id)" target="_blank" rel="noopener">查看 {{e.kind}}</a></template></template>
+  </template>
+  <p v-else>请先导入项目。个人项目保留原本的登录与授权要求；匿名模式仅演示合成数据。</p>
+ </section>
+</template>
+<style scoped>
+.qa-flow{display:flex;flex-direction:column;gap:12px;padding:20px}.qa-flow header{display:flex;justify-content:space-between;align-items:center;gap:10px}.qa-flow h2,.qa-flow h3{margin:0 0 8px}.qa-flow p{margin:4px 0;line-height:1.5}.demo-badge{font-size:.8rem;color:#147d57}.qa-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}.qa-grid div,.qa-row{padding:14px;border:1px solid var(--v6-border,#dadde2);border-radius:12px;display:flex;flex-direction:column;gap:5px}.qa-grid strong{font-size:1.5rem}.qa-row small{opacity:.75}.qa-row pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.8rem}.qa-actions{display:flex;gap:8px;flex-wrap:wrap}.qa-error{color:#b42631}.qa-notice{color:#197348}.qa-flow a{margin:5px 0;color:#1a73e8}
+</style>

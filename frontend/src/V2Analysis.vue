@@ -1,10 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { active, errorText, evidenceUrl, formatDate, parseList, query, read, short, statusLabel, tone, v2, v2Job, v2Project, v2Run, write } from './v2Api'
+import { ApiError } from './api'
 import type { Advice, AnalysisPreview, AnalysisRequest, AnalysisTask, Auth, CaseDefinition, ProjectRevision, Run, SourceDetail } from './v2Api'
 const props=defineProps<{ project:ProjectRevision; run?:Run|null; preferredCase?:string; preferredTask?:AnalysisTask }>()
 const emit=defineEmits<{ draft:[value:CaseDefinition] }>()
-const cloud=ref(false)
+const cloud=ref(false),apiMode=ref(false)
+interface ModelChoice {project_id:string;channel:'OFFLINE'|'LOCAL_QWEN'|'API'|'SOL';network_policy:string;profile_version:number;legacy_compatibility:boolean}
+const profile=ref<ModelChoice>(),profileError=ref('')
+const configured=computed(()=>!!profile.value&&!profile.value.legacy_compatibility)
+const external=computed(()=>cloud.value||apiMode.value)
+const modelOff=computed(()=>configured.value&&profile.value?.channel==='OFFLINE')
+const explicitSol=computed(()=>configured.value&&profile.value?.channel==='SOL')
 const agentMode=ref(false)
 const includeTrace=ref(false)
 const agentConfirmed=ref(false)
@@ -25,6 +32,8 @@ const relatedJob=ref('')
 const preview=ref<AnalysisPreview>()
 const previewPayload=ref<AnalysisRequest>()
 const previewSignature=ref('')
+const pendingSubmissions=ref<Record<string,{projectId:string;revision:string;task:AnalysisTask;runId?:string;caseId?:string;oldIds:string[]}>>({})
+const pendingProject=computed(()=>Object.values(pendingSubmissions.value).some(p=>p.projectId===props.project.project_id))
 const busy=ref(false)
 const previewBusy=ref(false)
 const error=ref('')
@@ -34,18 +43,51 @@ const source=ref<SourceDetail>()
 const sourceBusy=ref(false)
 const sourceError=ref('')
 const selectedJob=computed(()=>jobs.value.find(j=>j.job_id===selectedId.value))
+type DispatchReceipt={schema:string;provider:string;attempt_id:string;input_digest:string;dispatch_digest:string|null;response_digest:string|null;recovery_of:string|null;validation_status:string;events:string[];execution_evidence:Record<string,unknown>;timings:Record<string,number|null>}
+const originalOpinion=computed(()=>(selectedJob.value as (Advice&{original_model_opinion?:{advisory_only:boolean;observed_fact:boolean;content:unknown;digest:string}})|undefined)?.original_model_opinion)
+const selectedProof=computed(()=>(selectedJob.value as (Advice & {dispatch_receipt?:DispatchReceipt|null})|undefined)?.dispatch_receipt)
+const recoverable=computed(()=>Boolean((selectedJob.value as (Advice & {recovery_available?:boolean})|undefined)?.recovery_available))
+
+type AdviceCandidate={source_ref_id:string;path:string;symbol:string;start_line:number;end_line:number;reason:string;basis?:string;snippet:string|null;source_binding:string;evidence_ids:string[]}
+type AdviceProposal={kind:string;source_ref_id:string|null;job_id:string|null;change:string;before:string|null;after:string|null;evidence_ids:string[];side_effects:string[];retest_case_ids:string[]}
+type AdviceRetest={status:string;run_id:string|null;revision:string|null;patch_bound:boolean;limitations:string[];case_results:{case_id:string;purpose:string;classification:string;baseline_status:string|null;current_status:string|null;baseline_evidence_ids:string[];current_evidence_ids:string[];independent_rule_reverified:boolean}[]}
+type ProblemAdvice={schema:string;run_id:string;project_id:string;revision:string;limitations:string[];problems:{case_id:string;case_version:number;title:string;status:string;business_failure_verified:boolean;facts:{text:string;evidence_ids:string[];owner_receipt_refs?:{kind:string;evidence_id:string;evidence_digest:string}[]}[];candidates:AdviceCandidate[];inferences:{cause:string;verify:string;evidence_ids:string[];source_ref_ids:string[]}[];suggestions:AdviceProposal[];unknowns:string[];related_cases:{case_id:string;case_version:number;title:string;basis:string}[];retest:AdviceRetest}[]}
+const navigation=ref<ProblemAdvice>()
+const navigationBusy=ref(false),navigationError=ref(''),retestRunId=ref('')
+let navigationRequest=0
+async function loadNavigation(){
+ const request=++navigationRequest, run=props.run, pid=props.project.project_id
+ navigation.value=undefined;navigationError.value=''
+ if(!run||run.project_id!==pid||active(run.status)){navigationBusy.value=false;return}
+ navigationBusy.value=true
+ try{
+  const params:Record<string,string>={project_id:pid,revision:run.revision}
+  if(retestRunId.value.trim())params.retest_run_id=retestRunId.value.trim()
+  const result=await read<ProblemAdvice>(v2Run(run.run_id)+'/problem-advice'+query(params))
+  if(request!==navigationRequest)return
+  if(result.schema!=='ProblemAdvice/v1'||result.project_id!==pid||result.revision!==run.revision||result.run_id!==run.run_id)throw new Error('问题导航与当前运行不一致。')
+  navigation.value=result
+ }catch(err){if(request===navigationRequest)navigationError.value=errorText(err)}
+ finally{if(request===navigationRequest)navigationBusy.value=false}
+}
+watch(()=>[props.project.project_id,props.run?.run_id,props.run?.revision,props.run?.status,props.run?.finished_at],()=>{
+ retestRunId.value='';void loadNavigation()
+},{immediate:true})
+watch(()=>jobs.value.map(j=>j.job_id+':'+j.status).join('|'),()=>{if(props.run&&!navigationBusy.value)void loadNavigation()})
+const retestLabel=(status:string)=>({NOT_RUN:'未复测',UNVERIFIED:'复测证据未核验',VERIFIED_ISOLATED_COMPARISON:'已核验隔离版本对照'} as Record<string,string>)[status]||status
+const relationLabel=(basis:string)=>({original_failure:'原失败',precise_association:'精确关联（静态候选）',expanded_or_ambiguous:'扩大或待确认'} as Record<string,string>)[basis]||basis
 const tasks:Record<AnalysisTask,string>={T1:'提取需求规则',T2:'起草用例',T3:'诊断已证实失败',T4:'代码修改建议',T5:'解释关联影响'}
 const needsRun=computed(()=>['T3','T4','T5'].includes(task.value))
 const needsFailed=computed(()=>task.value==='T3'||task.value==='T4')
 const failedCases=computed(()=>[...new Set((props.run?.observations||[]).filter(o=>o.status==='FAIL').map(o=>o.case_id))].map(id=>({id,title:props.run?.cases.find(c=>c.case_id===id)?.title||id})))
 const priorDiagnostics=computed(()=>jobs.value.filter(j=>j.task==='T3'&&j.status==='complete'&&j.run_id===props.run?.run_id&&j.case_id===chosenCase.value))
 const matchesRun=computed(()=>!!props.run&&props.run.project_id===props.project.project_id&&!active(props.run.status))
-const signature=computed(()=>JSON.stringify([cloud.value,agentMode.value,includeTrace.value,props.project.project_id,props.project.revision,props.run?.run_id,task.value,requirements.value,rules.value,targets.value,chosenCase.value,relatedJob.value,auth.value?.authorized]))
+const signature=computed(()=>JSON.stringify([cloud.value,apiMode.value,agentMode.value,profile.value?.profile_version,profile.value?.channel,includeTrace.value,props.project.project_id,props.project.revision,props.run?.run_id,task.value,requirements.value,rules.value,targets.value,chosenCase.value,relatedJob.value,auth.value?.authorized]))
 // Unknown authorization is not equivalent to an explicitly disabled project.
 const authReady=computed(()=>!!auth.value && auth.value.project_id===props.project.project_id && !authLoading.value && !authBusy.value && !authError.value)
 const authLabel=computed(()=>authLoading.value?'读取授权中':authBusy.value?'授权变更中':!authReady.value?'授权状态未知':auth.value?.authorized?'本项目已授权':'默认关闭')
-const canPreview=computed(()=>authReady.value && !busy.value && !previewBusy.value && (!needsRun.value||matchesRun.value) && (!needsFailed.value||!!chosenCase.value))
-const canSubmit=computed(()=>!agentMode.value && authReady.value && (cloud.value ? auth.value?.sol_enabled && (preview.value?.input_bytes===0 || consent.value) : !!auth.value?.authorized) && !!preview.value?.authorized && !!previewPayload.value && previewSignature.value===signature.value && !busy.value && !previewBusy.value)
+const canPreview=computed(()=>authReady.value && !modelOff.value && !busy.value && !previewBusy.value && (!needsRun.value||matchesRun.value) && (!needsFailed.value||!!chosenCase.value))
+const canSubmit=computed(()=>!agentMode.value && !modelOff.value && authReady.value && (!configured.value||!preview.value?.route_blocked) && (apiMode.value ? !!auth.value?.authorized&&consent.value : cloud.value ? auth.value?.sol_enabled && (!explicitSol.value||!!auth.value?.authorized) && (preview.value?.input_bytes===0 || consent.value) : !!auth.value?.authorized) && !!preview.value?.authorized && !pendingSubmissions.value[preview.value.preview_digest] && !!previewPayload.value && previewSignature.value===signature.value && !busy.value && !previewBusy.value)
 let generation=0,sourceGeneration=0,listRequest=0,previewRequest=0
 let poll: number|undefined
 let polling=false
@@ -65,7 +107,7 @@ function chooseCase(){
 }
 watch(()=>[props.run?.run_id,props.preferredCase],chooseCase,{immediate:true})
 watch(task,()=>{includeTrace.value=false;relatedJob.value='';if(needsFailed.value&&!chosenCase.value)chooseCase()})
-watch(cloud,()=>{includeTrace.value=false})
+watch([cloud,apiMode],()=>{includeTrace.value=false})
 watch(selectedId,()=>{++sourceGeneration;source.value=undefined;sourceError.value='';sourceBusy.value=false})
 async function reload(reset=false) {
  if((polling||authBusy.value)&&!reset)return
@@ -73,8 +115,15 @@ async function reload(reset=false) {
  const current=()=>gen===generation&&request===listRequest&&id===props.project.project_id
  polling=true;authLoading.value=true;authError.value='';historyError.value=''
  try {
-  const [a,j,k]=await Promise.allSettled([read<Auth>(v2Project(id)+'/analysis-authorization'),read<Advice[]>(v2+'/analysis'+query({project_id:id})),read<Advice[]>(v2+'/analysis/agent/jobs'+query({project_id:id}))])
+  const [a,j,k,mp]=await Promise.allSettled([read<Auth>(v2Project(id)+'/analysis-authorization'),read<Advice[]>(v2+'/analysis'+query({project_id:id})),read<Advice[]>(v2+'/analysis/agent/jobs'+query({project_id:id})),read<ModelChoice>('/api/v6/projects/'+encodeURIComponent(id)+'/model-profile')])
   if(!current())return
+  if(mp.status==='fulfilled'&&mp.value.project_id===id&&['OFFLINE','LOCAL_QWEN','API','SOL'].includes(mp.value.channel)&&typeof mp.value.legacy_compatibility==='boolean'){
+   const changed=!profile.value||profile.value.profile_version!==mp.value.profile_version||profile.value.channel!==mp.value.channel
+   profile.value=mp.value;profileError.value=''
+   if(changed&&!mp.value.legacy_compatibility){
+    agentMode.value=false;cloud.value=mp.value.channel==='SOL';apiMode.value=mp.value.channel==='API';resetPreview()
+   }
+  }else{profile.value=undefined;profileError.value=mp.status==='rejected'?errorText(mp.reason):'模型偏好范围无法核验。'}
   if(a.status==='fulfilled'&&a.value&&a.value.project_id===id&&typeof a.value.authorized==='boolean')auth.value=a.value
   else {
    auth.value=undefined;resetPreview()
@@ -83,6 +132,16 @@ async function reload(reset=false) {
   if(j.status==='fulfilled'&&Array.isArray(j.value)){
    jobs.value=[...j.value,...(k.status==='fulfilled'&&Array.isArray(k.value)?k.value:[])].filter(row=>row.project_id===id).sort((a,b)=>(b.created_at||'').localeCompare(a.created_at||''))
    if(!jobs.value.some(row=>row.job_id===selectedId.value))selectedId.value=jobs.value[0]?.job_id||''
+   // A lost HTTP acknowledgement can conceal an already-created job. Only
+   // read the original history and match exact digest + scope + new job id.
+   // Never replay POST or infer a result from a similar title.
+   for(const [digest,pending] of Object.entries(pendingSubmissions.value)){
+    if(pending.projectId!==id)continue
+    const matches=jobs.value.filter(row=>row.provider!=='sol_agent'&&row.project_id===id&&row.revision===pending.revision&&
+     row.task===pending.task&&(row.run_id||undefined)===pending.runId&&(row.case_id||undefined)===pending.caseId&&
+     (row as Advice & {input_digest?:string}).input_digest===digest&&!pending.oldIds.includes(row.job_id))
+    if(matches.length===1){selectedId.value=matches[0].job_id;delete pendingSubmissions.value[digest]}
+   }
    if(k.status==='rejected'&&auth.value?.sol_agent_enabled)historyError.value='独立工单历史读取失败：'+errorText(k.reason)
   }else historyError.value=j.status==='rejected'?errorText(j.reason):'服务返回的分析历史格式不正确。'
  }finally{if(current()){polling=false;authLoading.value=false}}
@@ -92,11 +151,11 @@ function schedule() {
  poll=window.setInterval(()=>{if(!busy.value&&!previewBusy.value&&!authBusy.value&&jobs.value.some(jobActive))void reload()},1800)
 }
 function projectReset(){
- agentMode.value=false;includeTrace.value=false;cloud.value=false;++generation;++listRequest;polling=false;busy.value=false;authBusy.value=false;authLoading.value=true;authError.value='';historyError.value='';auth.value=undefined;authConfirm.value=false;jobs.value=[];selectedId.value='';requirements.value='';rules.value='[]';targets.value='[]';task.value=props.preferredTask||'T1';chooseCase();resetPreview();void reload(true)
+ agentMode.value=false;includeTrace.value=false;cloud.value=false;apiMode.value=false;profile.value=undefined;profileError.value='';++generation;++listRequest;polling=false;busy.value=false;authBusy.value=false;authLoading.value=true;authError.value='';historyError.value='';auth.value=undefined;authConfirm.value=false;jobs.value=[];selectedId.value='';requirements.value='';rules.value='[]';targets.value='[]';task.value=props.preferredTask||'T1';chooseCase();resetPreview();void reload(true)
 }
 watch(()=>props.project.project_id,projectReset)
 onMounted(()=>{void reload(true);schedule()})
-onUnmounted(()=>{++generation;++sourceGeneration;++listRequest;++previewRequest;if(poll!==undefined)window.clearInterval(poll)})
+onUnmounted(()=>{++navigationRequest;++generation;++sourceGeneration;++listRequest;++previewRequest;if(poll!==undefined)window.clearInterval(poll)})
 async function authorize(value:boolean) {
  if(!authReady.value||value&&!authConfirm.value)return
  const id=props.project.project_id,gen=generation
@@ -112,6 +171,7 @@ async function authorize(value:boolean) {
 function makeRequest():AnalysisRequest{
  const req:AnalysisRequest={project_id:props.project.project_id,revision:props.project.revision,task:task.value}
  if(agentMode.value)req.provider='sol_agent'
+ else if(apiMode.value)req.provider='api'
  else if(cloud.value)req.provider='sol'
  if(includeTrace.value&&['T3','T5'].includes(task.value))req.include_runtime_trace=true
  if(task.value==='T1')req.requirements=requirements.value
@@ -148,14 +208,23 @@ async function requestPreview() {
 }
 async function submit() {
  if(!canSubmit.value||!preview.value||!previewPayload.value)return
- const gen=generation,sig=signature.value
+ const gen=generation,sig=signature.value,payload=previewPayload.value,digest=preview.value.preview_digest
  busy.value=true;error.value=''
+ pendingSubmissions.value[digest]={projectId:payload.project_id,revision:payload.revision,task:payload.task,runId:payload.run_id,caseId:payload.case_id,oldIds:jobs.value.map(j=>j.job_id)}
  try{
-  const job=await write<Advice>(v2+'/analysis',{...previewPayload.value,...(cloud.value?{cloud_consent:true}:{}),preview_digest:preview.value.preview_digest})
+  const job=await write<Advice>(v2+'/analysis',{...payload,...(external.value?{cloud_consent:true}:{}),preview_digest:digest})
+  delete pendingSubmissions.value[digest]
   if(gen!==generation)return
   jobs.value=[job,...jobs.value.filter(j=>j.job_id!==job.job_id)];selectedId.value=job.job_id
   if(sig===signature.value){preview.value=undefined;previewPayload.value=undefined}
- }catch(err){if(gen===generation)error.value=errorText(err)}
+ }catch(err){
+  const definitelyRejected=err instanceof ApiError&&err.status>=400&&err.status<500
+  if(definitelyRejected)delete pendingSubmissions.value[digest]
+  if(gen===generation){
+   if(!definitelyRejected){resetPreview();await reload(true)}
+   if(gen===generation)error.value=definitelyRejected?errorText(err):pendingSubmissions.value[digest]?'派发结果未知；已只读查询历史，请核对原任务，不重新提交同一预览。':'已只读找到对应原任务，请查看下方历史。'
+  }
+ }
  finally{if(gen===generation)busy.value=false}
 }
 async function cancelJob(job:Advice) {
@@ -169,7 +238,8 @@ async function cancelJob(job:Advice) {
  finally{if(gen===generation)busy.value=false}
 }
 function selectAgent(value:boolean){
- agentMode.value=value;includeTrace.value=false;cloud.value=false;resetPreview()
+ if(value&&configured.value&&profile.value?.channel!=='SOL')return
+ agentMode.value=value;includeTrace.value=false;cloud.value=!value&&explicitSol.value;apiMode.value=!value&&configured.value&&profile.value?.channel==='API';resetPreview()
 }
 async function confirmAgentPreview(){
  if(!agentMode.value||!consent.value||!authReady.value||!auth.value?.authorized||!auth.value.sol_agent_enabled||!preview.value||!previewPayload.value||previewSignature.value!==signature.value||previewBusy.value)return
@@ -206,25 +276,58 @@ async function openSource(job:Advice,refId:string){
 }
 </script>
 <template>
- <section class="v2-panel" :aria-label="agentMode?'独立子智能体工单':cloud?'云端分析':'本地千问授权与分析'">
-  <div class="v2-row v2-between"><div><p class="eyebrow">ADVISORY ONLY</p><h2>{{agentMode?'GPT-6.2 Sol 子智能体工单':cloud?'GPT-6.2 Sol 云端分析':'本地 AI 分析'}}</h2></div><span class="badge" :data-tone="authReady&&auth?.authorized?'pass':'muted'" aria-live="polite">{{cloud||agentMode?'逐次确认':authLabel}}</span></div>
-  <div class="v2-row v2-actions"><button v-if="!agentMode" class="button button-quiet" :disabled="busy||previewBusy" @click="selectAgent(true)">独立子智能体工单（人工调度）</button><button v-else class="button button-quiet" :disabled="busy||previewBusy" @click="selectAgent(false)">返回本地 / CLI 分析</button></div>
-  <label v-if="!agentMode&&auth?.sol_enabled">分析模型<select v-model="cloud" :disabled="busy || previewBusy"><option :value="false">本机千问</option><option :value="true">GPT-6.2 Sol · OpenAI 云端</option></select></label>
+ <section v-if="props.run&&props.run.project_id===props.project.project_id" class="v2-panel" aria-label="无需模型的问题导航">
+  <div class="v2-row v2-between"><div><p class="eyebrow">EVIDENCE FIRST · 0 NEW MODEL CALLS</p><h2>问题与修改建议导航（无需模型）</h2></div><button class="button button-quiet" :disabled="navigationBusy||active(props.run.status)" @click="loadNavigation()">刷新问题导航</button></div>
+  <p class="v2-muted">固定运行 {{short(props.run.run_id)}} · 版本 {{short(props.run.revision)}}。此处只读，未调用模型、未修改源码。已核验的历史建议可供人工复核。</p>
+  <p v-if="navigationBusy" role="status" class="v2-muted">正在核验同一运行的证据、候选与历史建议…</p>
+  <p v-if="navigationError" role="alert" class="v2-error">问题导航不可用：{{navigationError}}</p><button v-if="navigationError&&retestRunId" class="button button-quiet" @click="retestRunId='';loadNavigation()">清除复测选择</button>
+  <template v-if="navigation">
+   <p v-for="line in navigation.limitations" :key="line" class="v2-muted">{{line}}</p>
+   <p v-if="!navigation.problems.length" class="v2-muted">当前无可核验问题卡；受阻、未覆盖和证据不足仍未知。</p>
+   <article v-for="problem in navigation.problems" :key="problem.case_id" class="v2-subpanel">
+    <div class="v2-row v2-between"><h3>{{problem.title}} · v{{problem.case_version}}</h3><span class="badge" :data-tone="problem.business_failure_verified?'fail':'muted'">{{problem.business_failure_verified?'已核验失败':'已观察，业务判定未核验'}}</span></div>
+    <h4>已观察事实</h4>
+    <div v-for="(fact,i) in problem.facts" :key="i"><p>{{fact.text}}</p><a v-for="id in fact.evidence_ids" :key="id" class="text-link v2-evidence-id" :href="evidenceUrl(navigation.run_id,id)" target="_blank" rel="noopener">证据 {{short(id)}}</a><p v-if="fact.owner_receipt_refs?.length" class="v2-muted">独立业主凭据 {{fact.owner_receipt_refs.length}} 条（非普通截图或源码链接）</p></div>
+    <h4>源码候选（最多三处）</h4><p v-if="!problem.candidates.length" class="v2-muted">暂无与该失败绑定的可核验候选。</p>
+    <details v-for="candidate in problem.candidates" :key="candidate.source_ref_id"><summary>{{candidate.path}} : {{candidate.start_line}}–{{candidate.end_line}} · {{candidate.symbol}}</summary><p>{{candidate.reason}} · {{candidate.source_binding==='verified'?'固定源码快照':'运行部署未核验，仅静态排查'}}</p><pre v-if="candidate.snippet" class="v2-json">{{candidate.snippet}}</pre><p v-else class="v2-muted">未提供可安全展示的片段。</p><a v-for="id in candidate.evidence_ids" :key="id" class="text-link v2-evidence-id" :href="evidenceUrl(navigation.run_id,id)" target="_blank" rel="noopener">证据 {{short(id)}}</a></details>
+    <h4>待验证推断与未知</h4><div v-for="(inference,i) in problem.inferences" :key="i"><p>{{inference.cause}}</p><p>验证方式：{{inference.verify}}</p></div><ul><li v-for="line in problem.unknowns" :key="line">{{line}}</li></ul>
+    <h4>最小修改建议 / 排查方向（未执行）</h4>
+    <div v-for="(item,i) in problem.suggestions" :key="i" class="v2-subpanel">
+     <strong>{{item.kind==='VALIDATED_MODEL_ADVICE'?'历史模型建议，已校验结构和引用':'确定性排查，不生成替换代码'}}</strong>
+     <p>{{item.change}}</p><p v-if="item.source_ref_id">位置：{{problem.candidates.find(c=>c.source_ref_id===item.source_ref_id)?.path}} · {{problem.candidates.find(c=>c.source_ref_id===item.source_ref_id)?.symbol}}</p>
+     <details v-if="item.before!==null&&item.after!==null"><summary>查看建议修改片段（未写入）</summary><pre class="v2-json">{{item.before}}</pre><pre class="v2-json">{{item.after}}</pre></details>
+     <p v-if="item.side_effects.length">风险：{{item.side_effects.join('；')}}</p>
+    </div>
+    <h4>关联用例与复测</h4><ul><li v-for="item in problem.related_cases" :key="item.case_id">{{item.title}} v{{item.case_version}} · {{relationLabel(item.basis)}}</li></ul>
+    <p><span class="badge" data-tone="muted">{{retestLabel(problem.retest.status)}}</span> <span v-if="problem.retest.patch_bound">已核验与历史建议的单一替换一致；不证明全部修复。</span></p>
+    <p v-for="line in problem.retest.limitations" :key="line" class="v2-muted">{{line}}</p>
+    <details v-if="problem.retest.case_results.length"><summary>复测前后结果（含关联及其他控制）</summary><div v-for="row in problem.retest.case_results" :key="row.case_id"><p>{{short(row.case_id)}} · {{row.baseline_status||'未知'}} → {{row.current_status||'未知'}} · {{row.classification}} · {{row.independent_rule_reverified?'独立规则已复核':'独立规则未完整复核'}}</p><a v-for="id in row.baseline_evidence_ids" :key="id" class="text-link v2-evidence-id" :href="evidenceUrl(navigation.run_id,id)" target="_blank" rel="noopener">原证据 {{short(id)}}</a><a v-for="id in row.current_evidence_ids" :key="id" class="text-link v2-evidence-id" :href="evidenceUrl(problem.retest.run_id||'',id)" target="_blank" rel="noopener">复测证据 {{short(id)}}</a></div></details>
+   </article>
+   <details v-if="navigation.problems.length"><summary>核对已完成的隔离复测运行（可选）</summary><label>指定同项目直接子快照的真实运行 ID<input v-model="retestRunId" placeholder="run_…" maxlength="128"/></label><button class="button button-quiet" :disabled="navigationBusy||!retestRunId.trim()" @click="loadNavigation()">只读核验复测</button><button class="button button-quiet" :disabled="navigationBusy" @click="retestRunId='';loadNavigation()">清除复测选择</button></details>
+  </template>
+ </section>
+ <section class="v2-panel" :aria-label="agentMode?'独立子智能体工单':apiMode?'API 分析':cloud?'云端分析':'本地千问授权与分析'">
+  <div class="v2-row v2-between"><div><p class="eyebrow">ADVISORY ONLY</p><h2>{{agentMode?'GPT-6.2 Sol 子智能体工单':modelOff?'关闭 AI · 确定性分析':apiMode?'API 分析':cloud?'GPT-6.2 Sol 云端分析':'本地 AI 分析'}}</h2></div><span class="badge" :data-tone="authReady&&auth?.authorized?'pass':'muted'" aria-live="polite">{{external||agentMode?'逐次确认':authLabel}}</span></div>
+  <div class="v2-row v2-actions"><button v-if="!agentMode" class="button button-quiet" :disabled="busy||previewBusy||(configured&&profile?.channel!=='SOL')" @click="selectAgent(true)">独立子智能体工单（人工调度）</button><button v-else class="button button-quiet" :disabled="busy||previewBusy" @click="selectAgent(false)">返回本地 / CLI 分析</button></div>
+  <p v-if="configured" class="v2-notice">项目通道偏好：{{profile?.channel}} · {{profile?.network_policy}}。更换通道请返回 V6 项目设置；选择通道不授权实际派发。<span v-if="modelOff">当前已关闭 AI；上方确定性问题导航继续可用。</span></p>
+  <p v-if="profileError" class="v2-muted">V6 模型状态不可核验：{{profileError}}。仅保留原有受授权流程；后端仍校验策略。</p>
+  <label v-if="!agentMode&&!configured&&auth?.sol_enabled">分析模型<select v-model="cloud" :disabled="busy || previewBusy"><option :value="false">本机千问</option><option :value="true">GPT-6.2 Sol · OpenAI 云端</option></select></label>
   <p v-if="agentMode" class="v2-notice">工单模式默认关闭。启用后仍需本项目授权、本次云处理同意和可信主控创建并领取工单。网页只核验预览、查看及取消真实工单；不会自动调用云模型、创建无主工单或显示领取秘密。<span v-if="!auth?.sol_agent_enabled"> 当前未启用。</span></p>
+  <p v-else-if="apiMode" class="v2-notice">仅使用已配置且当前项目批准的 API 端点；请求预览、逐次同意与提交分离，不自动试连、派发或回退云端。</p>
   <p v-else-if="cloud" class="v2-notice">使用 Codex 的 ChatGPT 登录和额度。预览可能含需求、测试数据和源码，请核对并确认允许外发。建议不会自动修改项目。</p>
   <p v-else class="v2-muted">仅允许已配置的本机回环千问；不更换模型、不出网。模型只能草拟规则、诊断或解释，不能批准用例、修改源码或改变功能状态。</p>
-  <div v-if="!cloud" class="v2-subpanel">
+  <div v-if="!cloud||explicitSol" class="v2-subpanel">
    <h3>项目独立授权</h3>
-   <p class="v2-muted">{{agentMode?'可信主控独立工单':auth?.model||'现有本地千问'}} · 只处理经预览的脱敏必要字段</p>
+   <p class="v2-muted">{{agentMode?'可信主控独立工单':apiMode?'已配置 API':explicitSol?'SOL 通道':auth?.model||'现有本地千问'}} · 只处理经预览的脱敏必要字段</p>
    <details v-if="auth?.allowed_fields?.length"><summary>允许发送的字段</summary><ul><li v-for="field in auth.allowed_fields" :key="field">{{field}}</li></ul></details>
    <p v-if="authLoading" class="v2-muted" role="status">正在读取本项目授权状态，确认后才能预览。</p>
    <template v-else-if="authError"><p class="v2-error" role="alert">授权状态读取失败：{{authError}}</p><button class="button button-quiet" :disabled="authBusy" @click="reload(true)">重新读取授权状态</button></template>
    <p v-else-if="authBusy" class="v2-muted" role="status">正在变更并核验项目授权状态…</p>
-   <template v-else-if="authReady&&!auth?.authorized"><label class="v2-check"><input type="checkbox" v-model="authConfirm"/>{{agentMode?'我允许本项目生成必要字段的工单预览；实际云处理还需逐次同意。':'我允许本项目经明确预览后，将必要需求、失败观察及候选片段发送给本机千问。'}}</label><button class="button button-main" :disabled="!authConfirm" @click="authorize(true)">授权本项目</button></template>
-   <template v-else-if="authReady"><button class="button button-quiet" @click="authorize(false)">{{agentMode?'撤销本项目分析授权':'撤销本地分析授权'}}</button><small class="v2-muted"> 撤销后不发送新任务，历史建议仍独立保留。</small></template>
+   <template v-else-if="authReady&&!auth?.authorized"><label class="v2-check"><input type="checkbox" v-model="authConfirm"/>{{agentMode||apiMode||explicitSol?'我允许本项目生成必要字段的请求预览；实际外部处理仍需逐次同意。':'我允许本项目经明确预览后，将必要需求、失败观察及候选片段发送给本机千问。'}}</label><button class="button button-main" :disabled="!authConfirm" @click="authorize(true)">授权本项目</button></template>
+   <template v-else-if="authReady"><button class="button button-quiet" @click="authorize(false)">{{agentMode||apiMode||explicitSol?'撤销本项目分析授权':'撤销本地分析授权'}}</button><small class="v2-muted"> 撤销后不发送新任务，历史建议仍独立保留。</small></template>
   </div>
   <section class="v2-subpanel">
-   <h3>生成分析预览</h3>
+   <h3>生成分析预览</h3><p class="v2-muted">模型不是问题导航的前提。预览与派发独立；派发或领取超时后只刷新原任务历史，确认状态后处理，不自动重新发起。</p>
    <label>分析任务<select v-model="task"><option v-for="(title,key) in tasks" :key="key" :value="key">{{title}}</option></select></label>
    <label v-if="task==='T1'">需求原文（文本 / Markdown，以空行分段）<textarea v-model="requirements" rows="5" maxlength="12000" placeholder="粘贴独立的需求文档，不含真实个人或业务数据。"></textarea></label>
    <template v-if="task==='T2'"><p class="v2-notice">必须先由人工核对规则原文与预期，不接受仅由页面实际结果推导的规则。</p><label>人工确认的规则 JSON 数组<textarea v-model="rules" rows="6" placeholder='[{"rule_id":"R1","condition":"","action":"...","expected":"...","passage_ids":["P1"]}]'></textarea></label><label>人工确认的测试目标 JSON 数组<textarea v-model="targets" rows="4" placeholder='[{"target_id":"T1","test_id":"total"}]'></textarea></label></template>
@@ -232,9 +335,10 @@ async function openSource(job:Advice,refId:string){
    <label v-if="['T3','T5'].includes(task)" class="v2-check"><input type="checkbox" v-model="includeTrace"/>附带最小已核验运行时摘要（默认不发送；服务自报不等于后台执行证明）</label>
    <label v-if="needsFailed">已证实失败的用例<select v-model="chosenCase"><option value="">选择失败用例</option><option v-for="value in failedCases" :key="value.id" :value="value.id">{{value.title}}</option></select></label>
    <label v-if="task==='T4'">关联既有诊断（可选）<select v-model="relatedJob"><option value="">不使用</option><option v-for="job in priorDiagnostics" :key="job.job_id" :value="job.job_id">{{short(job.job_id)}} · {{formatDate(job.created_at)}}</option></select></label>
-   <div class="v2-row v2-actions"><button class="button button-quiet" :disabled="!canPreview" @click="requestPreview">{{busy||previewBusy?'正在处理…':'预览将发送的输入'}}</button><button v-if="preview&&!agentMode" class="button button-main" :disabled="!canSubmit" @click="submit">{{preview.status==='blocked'?'记录受阻分析':cloud?(preview.input_bytes?'提交给 Sol':'仅记录程序事实'):'确认预览并提交本地分析'}}</button></div>
-   <div v-if="preview" class="v2-subpanel"><div class="v2-row v2-between"><h4>真实请求预览</h4><span class="badge" :data-tone="tone(preview.status)">{{statusLabel(preview.status)}}</span></div><p class="v2-muted">{{preview.model}} · {{preview.input_bytes}} bytes · 尚未调用模型</p><pre class="v2-json">{{JSON.stringify(cloud||agentMode?preview.model_input:preview.input,null,2)}}</pre><label v-if="cloud && preview.input_bytes && preview.status==='ready'" class="v2-check"><input type="checkbox" v-model="consent"/>我已核对以上内容，同意本次发送至 OpenAI。</label><div v-if="includeTrace" class="v2-subpanel"><h4>运行时摘要的实际预览状态</h4><p>{{traceStatus(preview.trace_status)}}</p><pre v-if="preview.trace_summary" class="v2-json">{{JSON.stringify(preview.trace_summary,null,2)}}</pre><p class="v2-muted">仅以此真实预览所列字段为准；缺失或未核验部分保持未知。</p></div><template v-if="agentMode"><p class="v2-muted v2-wrap">预览摘要：{{preview.preview_digest}}<br/>模型输入摘要：{{preview.wire_digest}}</p><label v-if="preview.enabled&&preview.authorized&&['consent_required','ready'].includes(preview.status)" class="v2-check"><input type="checkbox" v-model="consent" :disabled="previewBusy"/>我已查看上述输入，同意仅本次由可信主控向 OpenAI 子智能体处理所示必要信息。</label><button v-if="preview.enabled&&preview.authorized&&['consent_required','ready'].includes(preview.status)" class="button button-quiet" :disabled="!consent||agentConfirmed||previewBusy||!authReady" @click="confirmAgentPreview">核验本次同意与工单预览</button><div v-if="agentConfirmed&&consent" class="v2-notice" role="status"><strong>本次预览已核验；尚未创建工单，未调用模型。</strong><p>请通过可信主控明确发起本次工单。主控须重新核验授权及预览摘要，再创建、领取、提交经过校验的结果。下方任务历史只显示真实存在的任务。下载文件包含原始任务输入与预览摘要（不含领取或租约秘密）；仅交给你的可信主控。</p><button class="button button-main" :disabled="!authReady||!auth?.authorized||previewBusy" @click="exportAgentRequest">下载本次工单请求 JSON</button><p class="v2-wrap">项目 {{project.project_id}} · 快照 {{previewPayload?.revision}} · 任务 {{task}}<span v-if="previewPayload?.run_id"> · 运行 {{previewPayload.run_id}}</span></p></div></template><ul v-if="preview.omissions.length||preview.limitations.length" class="v2-muted"><li v-for="line in [...preview.omissions,...preview.limitations]" :key="line">{{line}}</li></ul></div>
+   <div class="v2-row v2-actions"><button class="button button-quiet" :disabled="!canPreview" @click="requestPreview">{{busy||previewBusy?'正在处理…':'预览将发送的输入'}}</button><button v-if="preview&&!agentMode" class="button button-main" :disabled="!canSubmit" @click="submit">{{preview.status==='blocked'?'记录受阻分析':apiMode?'确认并提交 API 分析':cloud?(preview.input_bytes?'提交给 Sol':'仅记录程序事实'):'确认预览并提交本地分析'}}</button></div>
+   <div v-if="preview" class="v2-subpanel"><div class="v2-row v2-between"><h4>真实请求预览</h4><span class="badge" :data-tone="tone(preview.status)">{{statusLabel(preview.status)}}</span></div><p class="v2-muted">{{preview.model}} · {{preview.input_bytes}} bytes · 尚未调用模型</p><p v-if="preview.cost" class="v2-muted">成本：{{preview.cost.estimated_amount==null?'未配置价格，费用未知':preview.cost.estimated_amount+' '+(preview.cost.currency||'')}} · {{preview.cost.note||''}}</p><p v-if="preview.route_blocked" class="v2-notice">当前项目策略阻止此模型路由，不能派发。</p><pre class="v2-json">{{JSON.stringify(external||agentMode?preview.model_input:preview.input,null,2)}}</pre><label v-if="external && preview.input_bytes && ['ready','consent_required'].includes(preview.status)" class="v2-check"><input type="checkbox" v-model="consent"/>我已核对以上内容，同意仅本次发送至{{apiMode?'已配置的 API 端点':' OpenAI'}}。</label><div v-if="includeTrace" class="v2-subpanel"><h4>运行时摘要的实际预览状态</h4><p>{{traceStatus(preview.trace_status)}}</p><pre v-if="preview.trace_summary" class="v2-json">{{JSON.stringify(preview.trace_summary,null,2)}}</pre><p class="v2-muted">仅以此真实预览所列字段为准；缺失或未核验部分保持未知。</p></div><template v-if="agentMode"><p class="v2-muted v2-wrap">预览摘要：{{preview.preview_digest}}<br/>模型输入摘要：{{preview.wire_digest}}</p><label v-if="preview.enabled&&preview.authorized&&['consent_required','ready'].includes(preview.status)" class="v2-check"><input type="checkbox" v-model="consent" :disabled="previewBusy"/>我已查看上述输入，同意仅本次由可信主控向 OpenAI 子智能体处理所示必要信息。</label><button v-if="preview.enabled&&preview.authorized&&['consent_required','ready'].includes(preview.status)" class="button button-quiet" :disabled="!consent||agentConfirmed||previewBusy||!authReady" @click="confirmAgentPreview">核验本次同意与工单预览</button><div v-if="agentConfirmed&&consent" class="v2-notice" role="status"><strong>本次预览已核验；尚未创建工单，未调用模型。</strong><p>请通过可信主控明确发起本次工单。主控须重新核验授权及预览摘要，再创建、领取、提交经过校验的结果。下方任务历史只显示真实存在的任务。下载文件包含原始任务输入与预览摘要（不含领取或租约秘密）；仅交给你的可信主控。</p><button class="button button-main" :disabled="!authReady||!auth?.authorized||previewBusy" @click="exportAgentRequest">下载本次工单请求 JSON</button><p class="v2-wrap">项目 {{project.project_id}} · 快照 {{previewPayload?.revision}} · 任务 {{task}}<span v-if="previewPayload?.run_id"> · 运行 {{previewPayload.run_id}}</span></p></div></template><ul v-if="preview.omissions.length||preview.limitations.length" class="v2-muted"><li v-for="line in [...preview.omissions,...preview.limitations]" :key="line">{{line}}</li></ul></div>
   </section>
+  <p v-if="pendingProject" class="v2-notice" role="status">存在未确认派发结果。匹配该摘要的任务提交保持禁用；请刷新历史核对原单，勿重新派发。</p>
   <p v-if="error" class="v2-error" role="alert">{{error}}</p>
   <section class="v2-subpanel">
    <div class="v2-row v2-between"><h3>独立分析任务历史</h3><button class="button button-quiet" :disabled="busy||previewBusy||authLoading||authBusy" @click="reload(true)">刷新分析任务</button></div>
@@ -244,9 +348,21 @@ async function openSource(job:Advice,refId:string){
     <button v-for="job in jobs" :key="job.job_id" type="button" class="v2-observation" :aria-pressed="job.job_id===selectedId" @click="selectedId=job.job_id"><span><strong>{{label(job)}}<span v-if="job.provider==='sol_agent'"> · 子智能体工单</span></strong><small>{{short(job.job_id)}} · {{short(job.revision)}}</small></span><span class="badge" :data-tone="tone(job.status)">{{statusLabel(job.status)}}</span></button>
    </div>
    <div v-if="selectedJob" class="v2-analysis-output">
-    <div class="v2-row v2-between"><h4>{{label(selectedJob)}} · {{statusLabel(selectedJob.status)}}</h4><button v-if="jobActive(selectedJob)" class="button button-stop" :disabled="busy" @click="cancelJob(selectedJob)">取消分析</button></div>
-    <p class="v2-muted">{{selectedJob.model || '程序判定'}} · {{selectedJob.provider==='sol_agent'?'子智能体工单 · 平台未调用模型 · 外部调用次数未知':'模型调用 '+selectedJob.calls+' 次'}} · {{selectedJob.cached?'已缓存复用':'非缓存'}} · 阶段 {{selectedJob.phase}}<span v-if="selectedJob.duration_ms!=null"> · 耗时 {{selectedJob.duration_ms}} ms</span></p>
-    <p v-if="selectedJob.provider==='sol_agent'" class="v2-notice">可信操作者领取及回填；{{selectedJob.worker_submission_received?'已收到并校验提交内容，模型身份仅为操作者声明。':'尚无已接收的外部结果，不能视为已调用模型。'}}</p><p class="v2-notice">以下为独立 AI 建议，不代替实测结论。</p>
+    <div class="v2-row v2-between"><h4>{{label(selectedJob)}} · {{statusLabel(selectedJob.status)}}</h4><button v-if="jobActive(selectedJob)||recoverable" class="button button-stop" :disabled="busy" @click="cancelJob(selectedJob)">{{recoverable?'取消恢复资格':'取消分析'}}</button></div>
+    <p class="v2-muted">{{selectedJob.model || '程序判定'}} · {{selectedJob.provider==='sol_agent'?'子智能体工单 · 平台未调用模型 · 外部调用次数未知':'平台记录尝试 '+selectedJob.calls+' 次'}} · {{selectedJob.cached?'已缓存复用':'非缓存'}} · 阶段 {{selectedJob.phase}}<span v-if="selectedJob.duration_ms!=null"> · 耗时 {{selectedJob.duration_ms}} ms</span></p>
+    <p v-if="selectedJob.provider==='sol_agent'" class="v2-notice">可信操作者领取及回填；{{selectedJob.worker_submission_received?(selectedJob.status==='complete'?'已收到且通过结构及证据引用校验；外部模型身份未独立核实。':'已收到提交，未通过最终核验或未完成。'):'尚无已接收的外部结果，不能视为已调用模型。'}}</p>
+    <details v-if="originalOpinion?.advisory_only===true&&originalOpinion.observed_fact===false"><summary>保留的原始模型意见（非实测事实）</summary><p class="v2-muted">与人工判断及确定性事实独立保存 · 摘要 {{short(originalOpinion.digest)}}</p><pre class="v2-json">{{JSON.stringify(originalOpinion.content,null,2)}}</pre></details>
+    <p v-if="recoverable" class="v2-notice">原工单中断并保持受阻。仅可信操作者可用原私有恢复能力和中断前已封存的同一回复恢复一次；不重新推理。</p>
+    <section v-if="selectedProof" class="v2-subpanel">
+     <h4>派发凭据记录（非模型身份证明）</h4>
+     <p>{{selectedProof.provider}} · {{selectedProof.validation_status}} · {{selectedProof.execution_evidence.replay?'原回复恢复':'独立任务'}}</p>
+     <p v-if="selectedProof.recovery_of">原受阻尝试：{{short(selectedProof.recovery_of)}}</p>
+     <p class="v2-muted">阶段 {{selectedProof.events.join(' → ')}}；外部模型调用次数 {{selectedProof.execution_evidence.external_model_calls??'未知'}}；独立副本复测未记录于此凭据。</p>
+     <p v-if="selectedProof.execution_evidence.operator_witness_declared" class="v2-muted">操作员声明已观察外部执行；不是平台独立核验。</p>
+     <details><summary>摘要与测量值</summary><pre class="v2-json">{{JSON.stringify(selectedProof,null,2)}}</pre></details>
+    </section>
+    <p v-else class="v2-muted">历史任务未采集派发凭据，不推断模型身份或次数。</p>
+    <p class="v2-notice">以下为独立 AI 建议，不代替实测结论。</p>
     <ul v-if="selectedJob.limitations.length" class="v2-muted"><li v-for="line in selectedJob.limitations" :key="line">{{line}}</li></ul>
     <div v-if="selectedJob.run_id&&selectedJob.trace_evidence_ids?.length" class="v2-subpanel">
      <strong>独立运行时摘要引用</strong><p class="v2-muted">与功能证据、源码定位分开；所引时序与服务自报不证明因果或后台执行。</p>

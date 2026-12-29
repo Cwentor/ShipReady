@@ -7,3 +7,6 @@ langgraph>=1,<2
 mcp>=1.12,<2
 python-dotenv>=1,<2
 reportlab>=4.2,<5
+
+# Local document ingestion (text-layer PDF, no OCR).
+pypdf>=5,<8
