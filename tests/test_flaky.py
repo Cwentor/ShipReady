@@ -83,9 +83,7 @@ class FlakyStoreTests(unittest.TestCase):
 
         reopened = FlakyStore(self.path)
         self.assertEqual(len(reopened.list_quarantines("good")), 1)
-        qmap = reopened.quarantine_map(["good"])
-        self.assertEqual(list(qmap), ["save"])
-        self.assertIn("不参与通过或回归判定", qmap["save"])
+        self.assertEqual(reopened.quarantine_map(["good"]), {"save": "连跑 5 次有翻转"})
 
         released = reopened.release("good", "save", reason="人工复核后恢复")
         self.assertFalse(released["active"])

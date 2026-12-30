@@ -22,7 +22,6 @@ DEFAULT_RUNS = 5
 CASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}\Z", re.ASCII)
 SCOPE = re.compile(r"(?:good|faulty|project:[0-9a-f]{32})\Z", re.ASCII)
 MAX_REASON = 300
-DEFAULT_REASON = "该用例已加入隔离，不参与通过或回归判定。"
 
 
 class QuarantineError(ValueError):
@@ -277,11 +276,11 @@ class FlakyStore:
             return [self._quarantine_row(row) for row in con.execute(sql, params).fetchall()]
 
     def quarantine_map(self, scopes: Iterable[str]) -> dict[str, str]:
-        """Return active case_id → reason; a quarantined case keeps its first recorded reason."""
+        """Return active case_id → raw recorded reason; comparison formats the label once."""
         result: dict[str, str] = {}
         for scope in dict.fromkeys(s for s in scopes if s):
             for row in self.list_quarantines(scope, active_only=True):
-                result.setdefault(row["case_id"], f"{DEFAULT_REASON}（隔离原因：{row['reason']}）")
+                result.setdefault(row["case_id"], row["reason"])
         return result
 
     def events(self, *, scope: str | None = None, case_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
