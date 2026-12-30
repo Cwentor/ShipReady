@@ -78,6 +78,7 @@ class FlakyApiTests(unittest.TestCase):
             self.assertEqual(res.status_code, 202, res.text)
             batch = wait_batch(client, res.json()["batch_id"])
             self.assertEqual(batch["status"], "completed")
+            self.assertTrue(all(r["status"] not in {"QUEUED", "RUNNING"} for r in batch["runs"]))
             self.assertEqual(len(batch["run_ids"]), 5)
             self.assertEqual(len(set(batch["run_ids"])), 5)
             self.assertNotIn(source_id, batch["run_ids"])

@@ -1142,8 +1142,10 @@ def create_app(
             and all(run["status"] in TERMINAL for run in runs)
         )
         task = request.app.state.batch_tasks.get(batch_id)
-        running = task is not None and not task.done()
-        status = "completed" if complete else ("running" if running else "stopped")
+        chain_running = task is not None and not task.done()
+        # The chain coroutine exits after enqueueing the last run, which may still be running.
+        any_run_active = any(run["status"] in ACTIVE for run in runs)
+        status = "completed" if complete else ("running" if (chain_running or any_run_active) else "stopped")
         quarantined_ids = flaky_store.quarantine_map((batch["fixture"],)).keys()
         return {
             "batch_id": batch["batch_id"],
