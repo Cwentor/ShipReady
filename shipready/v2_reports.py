@@ -13,10 +13,14 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
+from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException
 
-from .report_exports import _literal, _markdown, report_pdf
+from .report_exports import (
+    EvidencePackageError, EvidencePackageTooLarge, PackageArtifact,
+    _literal, _markdown, artifact_archive_path, report_pdf, write_evidence_package_file,
+)
 from .v2_common import error
 
 router = APIRouter()
@@ -492,7 +496,7 @@ pre{{white-space:pre-wrap;overflow-wrap:anywhere;max-width:50rem;font:inherit}}.
 <p><strong>本次报告：{e(report['report_functional_status'])}</strong>　历史保存：{e(report['saved_functional_status'])}</p>
 <p>运行 ID：{e(report['run_id'])}<br>项目：{e(report.get('project_id'))}<br>版本：{e(report.get('revision'))}</p>
 <p>功能结论来自独立规则与实际证据；本报告重新核对证据文件。源码候选、影响和 AI 建议均不是实测裁决。</p>
-<nav><a href="report.json">JSON</a> · <a href="report.pdf">PDF</a> · <a href="FIX_TASKS.md">修复清单</a></nav>
+<nav><a href="report.json">JSON</a> · <a href="report.pdf">PDF</a> · <a href="FIX_TASKS.md">修复清单</a> · <a href="evidence.zip">离线证据包</a></nav>
 <h2>用例和证据</h2><div class="table"><table><thead><tr><th>用例</th><th>结果</th><th>预期</th><th>实际</th><th>证据</th></tr></thead>
 <tbody>{"".join(rows) or '<tr><td colspan="5">暂无记录</td></tr>'}</tbody></table></div>
 {appendix}</html>"""
@@ -543,6 +547,56 @@ def v2_report_pdf(run_id: str) -> Response:
         error(503, "PDF_DEPENDENCY_MISSING", "本机尚未安装 ReportLab，JSON/HTML 仍然可用。")
     return Response(contents, media_type="application/pdf",
                     headers={"Content-Disposition": 'attachment; filename="ShipReady-v2-report.pdf"'})
+
+
+def _unlink_export(path: Any) -> None:
+    from pathlib import Path
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+@router.get("/runs/{run_id}/evidence.zip")
+def v2_evidence_zip(
+    run_id: str, baseline_run_id: str | None = None, baseline: str | None = None,
+) -> FileResponse:
+    """Stream a read-only offline evidence ZIP; never mutate historical run or evidence."""
+    report = report_snapshot(run_id)
+    services = _run_services()
+    evidence_meta = {row["evidence_id"]: row for row in report["evidence_integrity"]}
+
+    artifacts: list[PackageArtifact] = []
+    package_cases: list[dict[str, Any]] = []
+    for case in _qualified_cases(report):
+        cid = case["id"]
+        archive_paths = []
+        for eid in case["evidence_ids"]:
+            path = services.verified_evidence_path(run_id, eid)
+            item = evidence_meta.get(eid, {})
+            artifacts.append(PackageArtifact(cid, path.name, path, str(item.get("kind") or "")))
+            archive_paths.append(artifact_archive_path(cid, path.name))
+        package_cases.append({**case, "evidence": archive_paths})
+
+    baseline_id = baseline_run_id or baseline
+    comparison = services.compare_runs(run_id, baseline_id) if baseline_id else None
+    try:
+        zip_path, _manifest = write_evidence_package_file(
+            None, run_id=run_id, cases=package_cases, artifacts=artifacts,
+            project_id=str(report.get("project_id") or ""), revision=str(report.get("revision") or ""),
+            fixture=f"v2:{report.get('project_id', '')}", status=report["report_functional_status"],
+            model_mode=str(report.get("model_mode") or "none"), created_at=report.get("created_at"),
+            comparison=comparison,
+        )
+    except EvidencePackageTooLarge as exc:
+        error(413, "EVIDENCE_PACKAGE_TOO_LARGE", str(exc))
+    except EvidencePackageError as exc:
+        error(409, "EVIDENCE_PACKAGE_INVALID", str(exc))
+    download_name = f"{run_id[:120]}-evidence.zip"
+    return FileResponse(
+        zip_path, media_type="application/zip", filename=download_name,
+        background=BackgroundTask(_unlink_export, zip_path),
+    )
 
 
 @router.get("/runs/{run_id}/FIX_TASKS.md")

@@ -323,15 +323,16 @@ def _render_package_html(
     if comparison:
         comp_rows = []
         for row in _records(comparison.get("cases"), 128):
+            comp_id = row.get("case_id") or row.get("id")
             comp_rows.append(
-                f"<tr><td>{e(row.get('title') or row.get('case_id'))}<small>{e(row.get('case_id'))}</small></td>"
-                f"<td>{e(row.get('classification'))}</td><td>{e(row.get('reason'))}</td>"
+                f"<tr><td>{e(row.get('title') or comp_id)}<small>{e(comp_id)}</small></td>"
+                f"<td>{e(row.get('classification') or row.get('category'))}</td><td>{e(row.get('reason'))}</td>"
                 f"<td>{e(row.get('baseline_status'))} → {e(row.get('current_status'))}</td></tr>"
             )
         comparison_html = (
             '<section><h2>版本对比结论（只读参考）</h2>'
-            f"<p>基准运行：<code>{e(comparison.get('baseline_run_id'))}</code> · "
-            f"当前运行：<code>{e(comparison.get('current_run_id'))}</code> · "
+            f"<p>基准运行：<code>{e(comparison.get('baseline_run_id') or comparison.get('baseline_id'))}</code> · "
+            f"当前运行：<code>{e(comparison.get('current_run_id') or comparison.get('current_id'))}</code> · "
             f"对比状态：<strong>{e(comparison.get('status', 'UNVERIFIED'))}</strong></p>"
             '<div class="table"><table><thead><tr><th>用例</th><th>对比分类</th><th>原因</th>'
             "<th>基准 → 当前</th></tr></thead>"
