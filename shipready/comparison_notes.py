@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
 
-from .comparison import _project_proof
+from .comparison import QUARANTINE_CATEGORY, _project_proof
 
 _SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _REVISION = re.compile(r"[0-9a-f]{64}\Z")
@@ -78,6 +78,12 @@ def _category(
     category = _tag(case.get("category"))
     baseline_status, current_status = _tag(case.get("baseline_status")), _tag(case.get("current_status"))
     reason = _escape(case.get("reason")) or "比较结果未提供说明。"
+    reason_code = _tag(case.get("reason_code"))
+
+    if category == QUARANTINE_CATEGORY:
+        if reason_code == "CASE_QUARANTINED":
+            return category, reason
+        return "INCOMPARABLE", "隔离分类缺少明确标记，不能按隔离跳过。"
 
     if category not in _LABELS:
         return "INCOMPARABLE", "比较结果的分类未知，不能判定修复或回归。"
@@ -86,7 +92,6 @@ def _category(
     # evidence integrity; the renderer additionally refuses malformed claims.
     if category in _CASE_STATES:
         baseline_req, current_req = case.get("baseline_requirement_id"), case.get("current_requirement_id")
-        reason_code = _tag(case.get("reason_code"))
         if status not in _COMPARABLE or reason_code != "SAME_CRITERION":
             return "INCOMPARABLE", "运行不可比或验收规则未确认一致。"
         if not _segment(baseline_req) or not _segment(current_req) or baseline_req != current_req:
@@ -153,15 +158,18 @@ def comparison_markdown(result: Mapping[str, Any]) -> str:
         return "\n".join(out)
     if isinstance(raw_cases, list) and len(raw_cases) > _MAX_CASES:
         out.extend([f"报告最多展示 {_MAX_CASES} 条用例；摘要仅统计以下展示项。", ""])
+    labels = {**_LABELS, QUARANTINE_CATEGORY: "已隔离"} if counts.get(QUARANTINE_CATEGORY) else _LABELS
     out.extend(["## 摘要", "", "| 分类 | 数量 |", "| :--- | ---: |"])
-    for category, label in _LABELS.items():
+    for category, label in labels.items():
         out.append(f"| {label} ({category}) | {counts[category]} |")
+    if counts.get(QUARANTINE_CATEGORY):
+        out.extend(["", f"已隔离 {counts[QUARANTINE_CATEGORY]} 条（不参与通过/回归判定）。"])
     out.extend([
         "", "## 逐项对比", "",
         "| 用例 | 分类 | 基线 | 当前 | 需求编号（基线 → 当前） | 判断依据 | 基线证据 | 当前证据 |",
         "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ])
-    priority = {category: order for order, category in enumerate(_LABELS)}
+    priority = {category: order for order, category in enumerate(labels)}
     for case, category, reason, baseline_links, current_links in sorted(rows, key=lambda row: priority[row[1]]):
         title = _escape(case.get("title") or case.get("id"), 240) or "未命名用例"
         case_id = _escape(case.get("id"), 100)
@@ -170,6 +178,6 @@ def comparison_markdown(result: Mapping[str, Any]) -> str:
         new = _escape(case.get("current_status"), 40) or "无记录"
         old_req = _escape(case.get("baseline_requirement_id"), 80) or "无记录"
         new_req = _escape(case.get("current_requirement_id"), 80) or "无记录"
-        out.append(f"| {item} | {_LABELS[category]} | {old} | {new} | {old_req} → {new_req} | {reason} | {baseline_links} | {current_links} |")
+        out.append(f"| {item} | {labels[category]} | {old} | {new} | {old_req} → {new_req} | {reason} | {baseline_links} | {current_links} |")
     out.extend(["", "证据链接指向同一个本地 ShipReady 服务；离线阅读时应同时保留两次运行的证据文件。", ""])
     return "\n".join(out)

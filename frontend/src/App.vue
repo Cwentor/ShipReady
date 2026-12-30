@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import FailureReview from './FailureReview.vue'
 import RunComparison from './RunComparison.vue'
+import FlakyPanel from './FlakyPanel.vue'
 import ProjectImportDialog from './ProjectImportDialog.vue'
 import { api, ApiError, artifactHref, base, isProjectFixture, projectHref, projectIdFromFixture, projectRevisionsHref, runProjectRevision } from './api'
 import { assessFailureEvidence } from './failureAnalysis'
@@ -35,6 +36,7 @@ const caseId = ref('')
 const caseFilter = ref<'all' | 'failures'>('all')
 let casePickedManually = false
 const comparing = ref(false)
+const stability = ref(false)
 const artifact = ref('')
 const failedImages = ref(new Set<string>())
 const loadedImages = ref(new Set<string>())
@@ -166,7 +168,16 @@ function setCaseFilter(value: 'all' | 'failures') {
 }
 function showRunDetails() {
   comparing.value = false
+  stability.value = false
   if (!shownCases.value.some(item => item.id === caseId.value)) pickCase(defaultCase())
+}
+function showComparison() {
+  stability.value = false
+  comparing.value = true
+}
+function showStability() {
+  comparing.value = false
+  stability.value = true
 }
 function imageLoaded(event: Event) {
   const image = event.currentTarget as HTMLImageElement
@@ -247,6 +258,7 @@ async function selectRun(id: string, seed?: Run) {
   stopStream()
   runId.value = id
   comparing.value = false
+  stability.value = false
   caseFilter.value = 'all'
   casePickedManually = false
   run.value = null
@@ -504,10 +516,12 @@ onUnmounted(() => { ++revision; ++historyRequest; stopStream() })
           </div>
 
           <div v-if="reportReady" class="view-switch" aria-label="运行视图">
-            <button type="button" :aria-pressed="!comparing" @click="showRunDetails"><Icon name="file" :size="14"/>运行详情</button>
-            <button type="button" :aria-pressed="comparing" @click="comparing = true"><Icon name="layers" :size="14"/>版本对比</button>
+            <button type="button" :aria-pressed="!comparing && !stability" @click="showRunDetails"><Icon name="file" :size="14"/>运行详情</button>
+            <button type="button" :aria-pressed="comparing && !stability" @click="showComparison"><Icon name="layers" :size="14"/>版本对比</button>
+            <button type="button" :aria-pressed="stability" @click="showStability"><Icon name="clock" :size="14"/>稳定性与隔离</button>
           </div>
-          <RunComparison v-if="comparing && reportReady" :run="run" :runs="runs" :project-name="activeProject?.name" :project-revisions="revisions" @select-case="displayComparedCase"/>
+          <RunComparison v-if="comparing && !stability && reportReady" :run="run" :runs="runs" :project-name="activeProject?.name" :project-revisions="revisions" @select-case="displayComparedCase"/>
+          <FlakyPanel v-else-if="stability && reportReady" :key="run.id" :run="run"/>
           <template v-else>
           <div v-if="cases.length" class="case-filter-bar">
             <div class="case-filter" role="group" aria-label="筛选验收清单">

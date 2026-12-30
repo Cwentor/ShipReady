@@ -17,6 +17,8 @@ frontend/*.tsbuildinfo
 .DS_Store
 
 .shipready_deps/
+# Build cache belongs in .shipready_deps/, never at repo root
+/workbench-build.json
 
 # Local upgrade/migration material, never publish
 _SNAPSHOT_MANIFEST.json

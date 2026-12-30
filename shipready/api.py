@@ -25,7 +25,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.background import BackgroundTask
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -33,6 +33,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import __version__
 from .data_lock import hold_data_directory
 from .db import ACTIVE, TERMINAL, RunStore
+from .flaky import (
+    DEFAULT_RUNS, MAX_RUNS, MIN_RUNS, FlakyStore, QuarantineError,
+    clean_reason, summarize_runs, valid_case_id, valid_scope,
+)
 from .v2_common import request_scope
 from .qualified_owner_context import OwnerBindings, owner_bindings_scope
 from .projects import (
@@ -92,6 +96,31 @@ class NewRun(BaseModel):
     model_config = ConfigDict(extra="forbid")
     fixture: Literal["good", "faulty"]
     model_mode: Literal["mock", "live"] = "mock"
+
+
+MAX_REASON_LEN = 300
+
+
+class FlakyRerunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_id: str = Field(min_length=1, max_length=128)
+    times: int = Field(default=DEFAULT_RUNS, ge=MIN_RUNS, le=MAX_RUNS)
+    case_ids: list[str] | None = Field(default=None, max_length=MAX_CASES)
+
+
+class QuarantineCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_id: str = Field(min_length=1, max_length=128)
+    case_id: str = Field(min_length=1, max_length=100)
+    reason: str = Field(min_length=1, max_length=MAX_REASON_LEN)
+    sample_run_ids: list[str] | None = Field(default=None, max_length=MAX_RUNS)
+
+
+class QuarantineReleaseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope: str = Field(min_length=1, max_length=64)
+    case_id: str = Field(min_length=1, max_length=100)
+    reason: str = Field(default="", max_length=MAX_REASON_LEN)
 
 
 def _is_v2(path: str) -> bool:
@@ -702,12 +731,16 @@ def create_app(
             store = RunStore(directory / "runs.sqlite3")
             store.initialize()
             store.recover()
+            flaky = FlakyStore(directory / "flaky.sqlite3")
+            flaky.initialize()
             projects = ProjectStore(directory / "projects")
             projects.initialize()
             app.state.store = store
+            app.state.flaky = flaky
             app.state.projects = projects
             app.state.artifacts = artifacts
             app.state.tasks = {}
+            app.state.batch_tasks = {}
             app.state.capacity = asyncio.Semaphore(1)
             app.state.v2_data_dir = directory
             with request_scope(directory), owner_bindings_scope(owner_bindings):
@@ -723,11 +756,14 @@ def create_app(
                         finally:
                             await _v2_hooks(v2_components, ("shutdown_runs", "shutdown_analysis"))
                 finally:
+                    batch_tasks = list(app.state.batch_tasks.values())
+                    for task in batch_tasks:
+                        task.cancel()
                     tasks = list(app.state.tasks.values())
                     for task in tasks:
                         task.cancel()
-                    if tasks:
-                        await asyncio.gather(*tasks, return_exceptions=True)
+                    if batch_tasks or tasks:
+                        await asyncio.gather(*(batch_tasks + tasks), return_exceptions=True)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -899,16 +935,21 @@ def create_app(
             "live_configured": _live_configured(),
         }
 
+    def enqueue_run(
+        fixture: str, model_mode: str, project: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if len(app.state.tasks) >= MAX_ACTIVE:
+            raise HTTPException(429, "Too many queued runs. Wait for one to finish.")
+        run_id = uuid4().hex
+        store: RunStore = app.state.store
+        store.create(run_id, fixture, model_mode, metadata=project_provenance(project) if project is not None else None)
+        app.state.tasks[run_id] = asyncio.create_task(execute(run_id, fixture, model_mode, project))
+        return store.get(run_id)
+
     def queue_run(
         request: Request, fixture: str, model_mode: str, project: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if len(request.app.state.tasks) >= MAX_ACTIVE:
-            raise HTTPException(429, "Too many queued runs. Wait for one to finish.")
-        run_id = uuid4().hex
-        store: RunStore = request.app.state.store
-        store.create(run_id, fixture, model_mode, metadata=project_provenance(project) if project is not None else None)
-        request.app.state.tasks[run_id] = asyncio.create_task(execute(run_id, fixture, model_mode, project))
-        return require_run(request, run_id)
+        return enqueue_run(fixture, model_mode, project)
 
     @app.post("/api/runs", status_code=202)
     async def create_run(body: NewRun, request: Request) -> dict[str, Any]:
@@ -1047,9 +1088,12 @@ def create_app(
             raise HTTPException(422, "Imported runs can only compare within the same registered project.")
         from .comparison import compare_runs
         artifacts_root = request.app.state.artifacts
+        flaky_store: FlakyStore | None = getattr(request.app.state, "flaky", None)
+        quarantined = flaky_store.quarantine_map((baseline["fixture"], current["fixture"])) if flaky_store else {}
         return compare_runs(
             _comparison_snapshot(baseline, artifacts_root),
             _comparison_snapshot(current, artifacts_root),
+            quarantined=quarantined,
         )
 
     @app.get("/api/runs/{current_id}/compare")
@@ -1068,6 +1112,163 @@ def create_app(
             comparison_markdown(comparison), media_type="text/markdown",
             headers={"Content-Disposition": 'attachment; filename="ShipReady-comparison.md"'},
         )
+
+    def _raise_quarantine(exc: QuarantineError) -> None:
+        raise HTTPException(exc.status_code, str(exc)) from None
+
+    async def run_flaky_batch(
+        batch_id: str, times: int, fixture: str, model_mode: str,
+        project: dict[str, Any] | None, run_ids: list[str],
+    ) -> None:
+        store: RunStore = app.state.store
+        flaky_store: FlakyStore = app.state.flaky
+        while len(run_ids) < times:
+            last_id = run_ids[-1]
+            while True:
+                row = store.get(last_id)
+                if row is None or row["status"] not in ACTIVE:
+                    break
+                await asyncio.sleep(0.05)
+            try:
+                created = enqueue_run(fixture, model_mode, project)
+            except HTTPException:
+                break
+            new_id = created["id"]
+            flaky_store.append_batch_run(batch_id, new_id)
+            run_ids.append(new_id)
+
+    def flaky_batch_view(request: Request, batch_id: str) -> dict[str, Any]:
+        flaky_store: FlakyStore = request.app.state.flaky
+        batch = flaky_store.get_batch(batch_id)
+        if batch is None:
+            raise HTTPException(404, "Batch not found.")
+        store: RunStore = request.app.state.store
+        runs = [run for run in (store.get(rid) for rid in batch["run_ids"]) if run is not None]
+        complete = (
+            len(batch["run_ids"]) >= batch["times"]
+            and len(runs) == len(batch["run_ids"])
+            and all(run["status"] in TERMINAL for run in runs)
+        )
+        task = request.app.state.batch_tasks.get(batch_id)
+        chain_running = task is not None and not task.done()
+        # The chain coroutine exits after enqueueing the last run, which may still be running.
+        any_run_active = any(run["status"] in ACTIVE for run in runs)
+        status = "completed" if complete else ("running" if (chain_running or any_run_active) else "stopped")
+        quarantined_ids = flaky_store.quarantine_map((batch["fixture"],)).keys()
+        return {
+            "batch_id": batch["batch_id"],
+            "source_run_id": batch["source_run_id"],
+            "fixture": batch["fixture"],
+            "revision": batch["revision"],
+            "model_mode": batch["model_mode"],
+            "times": batch["times"],
+            "case_ids": batch["case_ids"],
+            "run_ids": batch["run_ids"],
+            "runs": [{"id": run["id"], "status": run["status"]} for run in runs],
+            "status": status,
+            "summary": summarize_runs(runs, case_ids=batch["case_ids"], quarantined_ids=quarantined_ids),
+        }
+
+    @app.get("/api/flaky/quarantines")
+    def list_quarantines(
+        request: Request, scope: str | None = Query(None, max_length=64),
+        include_inactive: bool = False,
+    ) -> dict[str, Any]:
+        if scope is not None and not valid_scope(scope):
+            raise HTTPException(422, "Scope must be good, faulty, or project:<32 hex chars>.")
+        return {
+            "quarantines": request.app.state.flaky.list_quarantines(scope, active_only=not include_inactive),
+        }
+
+    @app.get("/api/flaky/quarantine-events")
+    def list_quarantine_events(
+        request: Request, scope: str | None = Query(None, max_length=64),
+        case_id: str | None = Query(None, max_length=100), limit: int = Query(100, ge=1, le=200),
+    ) -> dict[str, Any]:
+        if scope is not None and not valid_scope(scope):
+            raise HTTPException(422, "Scope must be good, faulty, or project:<32 hex chars>.")
+        if case_id is not None and not valid_case_id(case_id):
+            raise HTTPException(422, "Invalid case_id.")
+        return {"events": request.app.state.flaky.events(scope=scope, case_id=case_id, limit=limit)}
+
+    @app.post("/api/flaky/quarantines", status_code=201)
+    def create_quarantine(body: QuarantineCreateRequest, request: Request) -> dict[str, Any]:
+        store: RunStore = request.app.state.store
+        source = require_run(request, body.run_id)
+        known = {row["id"] for row in source["cases"] if isinstance(row, dict)}
+        if not valid_case_id(body.case_id) or (known and body.case_id not in known):
+            raise HTTPException(422, "Case id does not belong to the source run.")
+        try:
+            reason = clean_reason(body.reason)
+        except QuarantineError as exc:
+            _raise_quarantine(exc)
+        sample_ids = list(dict.fromkeys(body.sample_run_ids)) if body.sample_run_ids else [body.run_id]
+        if not sample_ids or len(sample_ids) > MAX_RUNS:
+            raise HTTPException(422, "sample_run_ids must contain 1 to 20 run ids.")
+        for sample_id in sample_ids:
+            sample = store.get(sample_id)
+            if sample is None or sample["fixture"] != source["fixture"] or sample["status"] not in TERMINAL:
+                raise HTTPException(422, "Every sample run must be a finished run of the same fixture or project.")
+        try:
+            return request.app.state.flaky.quarantine(
+                source["fixture"], body.case_id, reason=reason, sample_run_ids=sample_ids,
+            )
+        except QuarantineError as exc:
+            _raise_quarantine(exc)
+
+    @app.post("/api/flaky/quarantines/release")
+    def release_quarantine(body: QuarantineReleaseRequest, request: Request) -> dict[str, Any]:
+        if not valid_scope(body.scope) or not valid_case_id(body.case_id):
+            raise HTTPException(422, "Invalid scope or case_id.")
+        reason = body.reason.strip()
+        try:
+            return request.app.state.flaky.release(body.scope, body.case_id, reason=reason)
+        except QuarantineError as exc:
+            _raise_quarantine(exc)
+
+    @app.post("/api/flaky/rerun", status_code=202)
+    async def start_flaky_rerun(body: FlakyRerunRequest, request: Request) -> dict[str, Any]:
+        store: RunStore = request.app.state.store
+        flaky_store: FlakyStore = request.app.state.flaky
+        source = require_run(request, body.run_id)
+        fixture = source["fixture"]
+        model_mode = source["model_mode"]
+        project: dict[str, Any] | None = None
+        revision = None
+        case_ids: list[str] | None = None
+        if body.case_ids is not None:
+            case_ids = list(dict.fromkeys(body.case_ids))
+            if not case_ids or any(not valid_case_id(cid) for cid in case_ids):
+                raise HTTPException(422, "case_ids must be valid non-empty case identifiers.")
+        if fixture.startswith("project:"):
+            project_id = fixture.split(":", 1)[1]
+            metadata = source.get("metadata") or {}
+            pinned = (metadata.get("project") or {}).get("revision") or metadata.get("fixture_revision")
+            revision = pinned if isinstance(pinned, str) and re.fullmatch(r"[0-9a-f]{64}", pinned) else None
+            try:
+                project = request.app.state.projects.snapshot(project_id, revision)
+            except ProjectSnapshotError:
+                raise HTTPException(409, "Project snapshot cannot be verified.") from None
+            if project is None:
+                raise HTTPException(409, "The pinned project revision is no longer available.")
+            revision = project["revision"]
+            model_mode = "mock"
+        created = queue_run(request, fixture, model_mode, project)
+        batch_id = uuid4().hex
+        first_run_id = created["id"]
+        flaky_store.create_batch(
+            batch_id=batch_id, source_run_id=source["id"], fixture=fixture, revision=revision,
+            model_mode=model_mode, times=body.times, case_ids=case_ids, first_run_id=first_run_id,
+        )
+        run_ids = [first_run_id]
+        task = asyncio.create_task(run_flaky_batch(batch_id, body.times, fixture, model_mode, project, run_ids))
+        app.state.batch_tasks[batch_id] = task
+        task.add_done_callback(lambda _t, key=batch_id: app.state.batch_tasks.pop(key, None))
+        return flaky_batch_view(request, batch_id)
+
+    @app.get("/api/flaky/batches/{batch_id}")
+    def read_flaky_batch(batch_id: str, request: Request) -> dict[str, Any]:
+        return flaky_batch_view(request, batch_id)
 
     @app.get("/api/runs/{run_id}/events")
     async def events(
