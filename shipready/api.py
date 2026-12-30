@@ -26,6 +26,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.background import BackgroundTask
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -621,6 +622,13 @@ async def _default_project_verify(project: dict[str, Any], evidence_dir: Path, e
     return await run_project_verification(project, evidence_dir, emit)
 
 
+def _cleanup_export_file(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        LOGGER.warning("Temporary evidence export cleanup failed.")
+
+
 def _run_report(run: dict[str, Any]) -> str:
     e = lambda s: escape(str(s), quote=True)
     rows = []
@@ -660,7 +668,7 @@ def _run_report(run: dict[str, Any]) -> str:
 <p><strong>{e(run['status'])}</strong> · Fixture: {e(run['fixture'])} · Model requested: {e(run['model_mode'])}</p>
 <p>Run: {e(run['id'])}<br>Created: {e(run['created_at'])}</p>
 <p>{e(notice)}</p>
-<nav><a href="report.json">Structured JSON</a> · <a href="report.pdf">Report PDF</a> · <a href="FIX_TASKS.md">Fix tasks</a></nav>
+<nav><a href="report.json">Structured JSON</a> · <a href="report.pdf">Report PDF</a> · <a href="FIX_TASKS.md">Fix tasks</a> · <a href="evidence.zip">Evidence ZIP</a></nav>
 <h2>Cases and evidence</h2>
 <div class="box"><table><thead><tr><th>Case</th><th>Status</th><th>Expected</th><th>Observed</th><th>Evidence</th></tr></thead><tbody>{body}</tbody></table></div>
 <details><summary>Run activity</summary><ol>{timeline}</ol></details></html>"""
@@ -1325,6 +1333,84 @@ def create_app(
         return Response(
             contents, media_type="application/pdf",
             headers={"Content-Disposition": 'attachment; filename="ShipReady-report.pdf"'},
+        )
+
+    @app.get("/api/runs/{run_id}/evidence.zip")
+    def evidence_zip_export(run_id: str, request: Request, baseline: str | None = None) -> FileResponse:
+        from .report_exports import (
+            EvidencePackageError, EvidencePackageTooLarge, PackageArtifact,
+            artifact_archive_path, write_evidence_package_file,
+        )
+        run = require_run(request, run_id)
+        directory = request.app.state.artifacts / run_id
+        if directory.is_symlink():
+            raise HTTPException(409, "Evidence directory is not trusted.")
+
+        # Reuse the run's registered evidence manifest and per-file whitelist/size checks.
+        registered: dict[str, dict[str, Any]] = {}
+        ambiguous: set[str] = set()
+        for entry in run.get("metadata", {}).get("evidence_manifest", []):
+            if not isinstance(entry, dict) or not isinstance(entry.get("filename"), str):
+                continue
+            name = entry["filename"]
+            if name in registered:
+                ambiguous.add(name)
+            else:
+                registered[name] = entry
+        for name in ambiguous:
+            registered.pop(name, None)
+
+        artifacts: list[PackageArtifact] = []
+        package_cases: list[dict[str, Any]] = []
+        for case in run["cases"][:MAX_CASES]:
+            cid = case["id"]
+            names = list(dict.fromkeys(
+                name for name in case.get("evidence", [])[:64]
+                if isinstance(name, str) and VALID_NAME.fullmatch(name)
+            )) if isinstance(case.get("evidence"), list) else []
+            declared_paths = []
+            for name in names:
+                entry = registered.get(name)
+                if entry is None:
+                    continue  # Unregistered files never enter the package.
+                declared_paths.append(artifact_archive_path(cid, name))
+                size, digest = entry.get("bytes"), entry.get("sha256")
+                if type(size) is not int or not 0 < size <= MAX_ARTIFACT_BYTES:
+                    continue
+                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    continue
+                path = _artifact(directory, name)
+                if path is None or not _matches_manifest(path, size, digest):
+                    continue
+                suffix = path.suffix.lower()
+                kind = (
+                    "observation" if (name == "observation.json" or name.endswith(".observation.json"))
+                    else "screenshot" if suffix in {".png", ".jpg", ".jpeg", ".webp"}
+                    else "file"
+                )
+                artifacts.append(PackageArtifact(cid, name, path, kind))
+            package_cases.append({**case, "case_id": cid, "evidence": declared_paths})
+
+        comparison = compare_saved(run_id, baseline, request) if baseline else None
+        metadata = run.get("metadata", {})
+        project = metadata.get("project") if isinstance(metadata.get("project"), dict) else {}
+        try:
+            zip_path, _manifest = write_evidence_package_file(
+                None, run_id=run_id, cases=package_cases, artifacts=artifacts,
+                project_id=str(project.get("id")) if project.get("id") else None,
+                revision=metadata.get("fixture_revision") or (str(project.get("revision")) if project.get("revision") else None),
+                fixture=run.get("fixture"), status=run.get("status", "UNKNOWN"),
+                model_mode=run.get("model_mode"), created_at=run.get("created_at"),
+                comparison=comparison,
+            )
+        except EvidencePackageTooLarge as exc:
+            raise HTTPException(413, str(exc)) from exc
+        except EvidencePackageError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        download_name = f"{re.sub(r'[^A-Za-z0-9_-]', '_', run_id)[:120] or 'run'}-evidence.zip"
+        return FileResponse(
+            zip_path, media_type="application/zip", filename=download_name,
+            background=BackgroundTask(_cleanup_export_file, zip_path),
         )
 
     @app.get("/api/runs/{run_id}/artifacts/{filename}")
