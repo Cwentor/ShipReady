@@ -632,6 +632,7 @@ onUnmounted(() => { ++revision; ++historyRequest; stopStream() })
             <a class="button button-quiet" :href="base(run.id) + '/report.pdf'" :download="'shipready-' + run.id + '.pdf'">PDF <Icon name="download" :size="13"/></a>
             <a class="button button-quiet" :href="base(run.id) + '/report.json'" :download="'shipready-' + run.id + '.json'">JSON <Icon name="download" :size="13"/></a>
             <a class="button button-quiet" :href="base(run.id) + '/FIX_TASKS.md'" :download="'shipready-' + run.id + '-FIX_TASKS.md'">修复任务 <Icon name="download" :size="13"/></a>
+            <a class="button button-quiet" :href="base(run.id) + '/evidence.zip'" :download="'shipready-' + run.id + '-evidence.zip'">离线证据包 <Icon name="download" :size="13"/></a>
           </div>
           <p v-else class="aside-empty">运行结束后开放报告。</p>
           <button v-if="run && isActive(run.status)" type="button" class="button button-stop" :disabled="cancelling" @click="cancel"><Icon name="stop" :size="14"/> {{ cancelling ? '取消中…' : '取消本次运行' }}</button>

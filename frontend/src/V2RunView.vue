@@ -34,6 +34,7 @@ const pickedObservation = computed(()=>observations.value.find(o=>key(o)===picke
 const linkedEvidence = computed(()=>props.run.evidence.filter(item=>pickedObservation.value?.evidence_ids.includes(item.evidence_id)))
 const screenshot = computed(()=>linkedEvidence.value.find(item=>item.kind==='screenshot' && item.available!==false))
 const screenshotUrl = computed(()=>screenshot.value?evidenceUrl(props.run.run_id,screenshot.value.evidence_id):'')
+const evidencePackageUrl = computed(()=>v2Run(props.run.run_id)+'/evidence.zip'+(comparison.value&&baselineId.value?'?'+new URLSearchParams({baseline_run_id:baselineId.value}).toString():''))
 const done = computed(()=>!active(props.run.status))
 const baselines=computed(()=>props.runs.filter(r=>r.run_id!==props.run.run_id&&r.project_id===props.run.project_id&&!active(r.status)))
 const selectedRows=computed(()=>props.run.cases.length?props.run.cases:props.run.planned_cases||[])
@@ -134,7 +135,7 @@ async function compare() {
    <p class="v2-muted v2-wrap">运行：{{run.run_id}} · {{formatDate(run.created_at)}} · 固定版本：{{run.revision}}</p>
    <p class="v2-muted">功能状态由真实浏览器及接口证据决定。模型分析独立、默认不调用；功能报告不等待 AI。 <span v-if="active(run.status)" class="badge">{{stream}}</span></p>
    <p v-if="run.recorded_status" class="v2-notice">历史状态：{{statusLabel(run.recorded_status)}}。部分证据无法核验，当前结论已重新评估。</p>
-   <div v-if="done" class="v2-row v2-actions"><a class="button button-quiet" :href="v2Run(run.run_id)+'/report.html'" target="_blank" rel="noopener">HTML 报告</a><a class="button button-quiet" :href="v2Run(run.run_id)+'/report.json'" download>JSON 报告</a><a class="button button-quiet" :href="v2Run(run.run_id)+'/report.pdf'" download>PDF 报告</a><a class="button button-quiet" :href="v2Run(run.run_id)+'/FIX_TASKS.md'" download>修复任务</a><button class="button button-quiet" @click="emit('analyze',run,pickedObservation?.case_id)">AI 分析</button></div>
+   <div v-if="done" class="v2-row v2-actions"><a class="button button-quiet" :href="v2Run(run.run_id)+'/report.html'" target="_blank" rel="noopener">HTML 报告</a><a class="button button-quiet" :href="v2Run(run.run_id)+'/report.json'" download>JSON 报告</a><a class="button button-quiet" :href="v2Run(run.run_id)+'/report.pdf'" download>PDF 报告</a><a class="button button-quiet" :href="v2Run(run.run_id)+'/FIX_TASKS.md'" download>修复任务</a><a class="button button-quiet" :href="evidencePackageUrl" :download="'shipready-'+run.run_id+'-evidence.zip'">离线证据包</a><button class="button button-quiet" @click="emit('analyze',run,pickedObservation?.case_id)">AI 分析</button></div>
   </header>
   <V2ProblemCards :run="run" :runs="runs" :project-cases="projectCases" :target-revision="targetRevision" :busy="busy" @retest="(ids,versions)=>emit('retest',ids,versions)" @analyze="caseId=>emit('analyze',run,caseId)" @drafts="emit('drafts',run.revision)"/>
   <section class="v2-panel">
