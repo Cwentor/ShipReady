@@ -21,6 +21,7 @@ const categories: {id: ComparisonCategory; label: string; tone: string; icon: st
   {id:'STILL_FAILING', label:'仍失败', tone:'fail', icon:'x'},
   {id:'UNCHANGED_PASS', label:'仍通过', tone:'pass', icon:'checks'},
   {id:'INCOMPARABLE', label:'不可对比', tone:'warn', icon:'info'},
+  {id:'QUARANTINED', label:'已隔离', tone:'warn', icon:'info'},
 ]
 const categoryMap = Object.fromEntries(categories.map(c => [c.id, c])) as Record<ComparisonCategory,(typeof categories)[number]>
 const verdictLabel: Record<RunComparison['status'],string> = {
@@ -127,7 +128,7 @@ async function compare() {
     if (response.baseline_id !== reference || response.current_id !== current || !Array.isArray(response.cases))
       throw new Error('服务返回的对比结果与所选版本不一致。')
     comparison.value = response
-    const priority: ComparisonCategory[] = ['REGRESSION', 'FIXED', 'STILL_FAILING', 'INCOMPARABLE', 'UNCHANGED_PASS']
+    const priority: ComparisonCategory[] = ['REGRESSION', 'FIXED', 'STILL_FAILING', 'INCOMPARABLE', 'UNCHANGED_PASS', 'QUARANTINED']
     const first = response.cases.slice().sort((a,b) => priority.indexOf(a.category) - priority.indexOf(b.category))[0]
     if (first) pick(first)
   } catch (err) {
@@ -191,6 +192,9 @@ onUnmounted(() => pending?.abort())
         </div>
         <div v-if="comparison.metadata?.mixed_model_modes" class="comparison-note">
           <Icon name="info" :size="17"/><span>两次运行的模型模式不同。此处只比较功能验收，不对模型表现作结论。</span>
+        </div>
+        <div v-if="(comparison.counts?.QUARANTINED ?? 0) > 0" class="comparison-note missing">
+          <Icon name="info" :size="17"/><span>已隔离 {{ comparison.counts?.QUARANTINED }} 条（不参与通过/回归判定）。解除隔离后恢复按同规则对比。</span>
         </div>
         <div v-if="comparison.status !== 'COMPARED' || comparison.reason" class="comparison-note">
           <Icon name="info" :size="17"/>
