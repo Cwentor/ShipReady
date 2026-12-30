@@ -164,6 +164,10 @@ def test_report_html_opens_offline_in_browser_without_external_requests(tmp_path
             assert "失败项<script>" in page.inner_text("body")
             imgs = page.locator("figure img")
             assert imgs.count() == 2
+            page.wait_for_function(
+                "() => Array.from(document.querySelectorAll('figure img'))"
+                ".every(img => img.complete && img.naturalWidth > 0)"
+            )
             for i in range(imgs.count()):
                 assert imgs.nth(i).evaluate("img => img.complete && img.naturalWidth > 0")
             browser.close()
