@@ -126,7 +126,23 @@ export async function api<T>(url: string, init?: RequestInit): Promise<T> {
   return value as T
 }
 
-export type ComparisonCategory = 'REGRESSION' | 'FIXED' | 'STILL_FAILING' | 'UNCHANGED_PASS' | 'INCOMPARABLE'
+export type ComparisonCategory = 'REGRESSION' | 'FIXED' | 'STILL_FAILING' | 'UNCHANGED_PASS' | 'INCOMPARABLE' | 'QUARANTINED'
+export interface FlakyCaseSummary {
+  case_id: string; pass: number; fail: number; blocked_unverified: number; other_unconfirmed: number;
+  valid_runs: number; suspected_flaky: boolean; quarantined: boolean; sample_run_ids: string[]
+}
+export interface FlakySummary {
+  runs_finished: number; cases: FlakyCaseSummary[]; suspected_count: number; quarantined_count: number
+}
+export interface FlakyBatch {
+  batch_id: string; source_run_id: string; fixture: string; revision?: string | null; model_mode: string;
+  times: number; case_ids?: string[] | null; run_ids: string[]; runs: { id: string; status: string }[];
+  status: 'running' | 'completed' | 'stopped'; summary: FlakySummary
+}
+export interface FlakyQuarantine {
+  scope: string; case_id: string; reason: string; sample_run_ids: string[];
+  active: boolean; created_at: string; updated_at: string; released_at?: string | null
+}
 export interface ComparedCase {
   id: string
   title: string

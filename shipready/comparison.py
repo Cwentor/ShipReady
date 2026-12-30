@@ -10,6 +10,8 @@ from collections.abc import Mapping
 from typing import Any
 
 CATEGORIES = ("REGRESSION", "FIXED", "STILL_FAILING", "UNCHANGED_PASS", "INCOMPARABLE")
+QUARANTINE_CATEGORY = "QUARANTINED"
+QUARANTINE_REASON = "该用例已加入隔离，不参与通过或回归判定。"
 _COMPARABLE_RUN_STATUSES = frozenset({"PASS", "FAIL", "PARTIAL"})
 _COMPARABLE_CASE_STATUSES = frozenset({"PASS", "FAIL"})
 _MODEL_MODES = frozenset({"mock", "live"})
@@ -179,8 +181,25 @@ def _label(value: object) -> str | None:
     return value if isinstance(value, str) and len(value) <= 150 else None
 
 
-def compare_runs(baseline: dict, current: dict) -> dict[str, Any]:
-    """Compare baseline → current. Never infer improvements from absent evidence."""
+def compare_runs(
+    baseline: dict, current: dict, *, quarantined: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Compare baseline → current. Never infer improvements from absent evidence.
+
+    Explicitly quarantined cases are reported under a separate QUARANTINED bucket
+    and never counted as REGRESSION or FIXED. The original CATEGORIES tuple and
+    its meaning are unchanged.
+    """
+    quarantine_notes: dict[str, str] = {}
+    if isinstance(quarantined, Mapping):
+        for case_id, raw_reason in quarantined.items():
+            if not _valid_id(case_id):
+                continue
+            extra = raw_reason.strip()[:200] if isinstance(raw_reason, str) else ""
+            # Only explicit quarantine reasons from the API/store are trusted as labels.
+            if not extra and raw_reason is not None and not isinstance(raw_reason, str):
+                continue
+            quarantine_notes[case_id] = f"{QUARANTINE_REASON} 隔离原因：{extra}" if extra else QUARANTINE_REASON
     previous, previous_duplicates = _cases(baseline)
     latest, latest_duplicates = _cases(current)
     prev_refs, prev_ambiguous = _requirements(baseline)
@@ -198,6 +217,8 @@ def compare_runs(baseline: dict, current: dict) -> dict[str, Any]:
     cur_rules = _project_check_digests(current) if cross_revision else {}
 
     counts = dict.fromkeys(CATEGORIES, 0)
+    if quarantine_notes:
+        counts[QUARANTINE_CATEGORY] = 0
     cases = []
     for case_id in dict.fromkeys([*previous, *latest]):
         old = previous.get(case_id, {})
@@ -207,7 +228,10 @@ def compare_runs(baseline: dict, current: dict) -> dict[str, Any]:
         old_proof, new_proof = _evidence(old, prev_manifest), _evidence(new, cur_manifest)
         duplicate = case_id in previous_duplicates or case_id in latest_duplicates
         reason_code = None
-        if not run_ready:
+        quarantine_note = quarantine_notes.get(case_id)
+        if quarantine_note is not None:
+            category, reason, reason_code = QUARANTINE_CATEGORY, quarantine_note, "CASE_QUARANTINED"
+        elif not run_ready:
             reason_code = "RUN_NOT_COMPARABLE"
         elif imported and not project_scope:
             reason_code = "PROJECT_SCOPE_MISMATCH"
@@ -238,10 +262,11 @@ def compare_runs(baseline: dict, current: dict) -> dict[str, Any]:
             reason_code = "SCREENSHOT_UNCONFIRMED"
         elif cross_revision and not all(_project_proof(case_id, side) for side in (old_proof, new_proof)):
             reason_code = "PROJECT_PROOF_UNCONFIRMED"
-        if reason_code:
-            category, reason = "INCOMPARABLE", _REASONS[reason_code]
-        else:
-            category, reason = _STATES[before, after]
+        if quarantine_note is None:
+            if reason_code:
+                category, reason = "INCOMPARABLE", _REASONS[reason_code]
+            else:
+                category, reason = _STATES[before, after]
         counts[category] += 1
         cases.append({
             "id": case_id,
@@ -257,11 +282,12 @@ def compare_runs(baseline: dict, current: dict) -> dict[str, Any]:
             "current_requirement_id": cur_refs.get(case_id) if case_id not in cur_ambiguous else None,
         })
 
-    comparable_count = len(cases) - counts["INCOMPARABLE"]
+    non_quarantined = len(cases) - counts.get(QUARANTINE_CATEGORY, 0)
+    comparable_count = non_quarantined - counts["INCOMPARABLE"]
     return {
         "baseline_id": _label(baseline.get("id")),
         "current_id": _label(current.get("id")),
-        "status": "INCOMPARABLE" if comparable_count == 0 else ("PARTIAL" if comparable_count < len(cases) else "COMPARED"),
+        "status": "INCOMPARABLE" if comparable_count == 0 else ("PARTIAL" if comparable_count < non_quarantined else "COMPARED"),
         "counts": counts,
         "cases": cases,
         "metadata": {

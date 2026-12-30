@@ -90,6 +90,40 @@ exact historical snapshot. Missing definition proof is
 `RULE_DEFINITION_UNKNOWN`. Importing the same content as a different project
 does not create shared lineage.
 
+### Flaky reruns and quarantine
+
+Flaky stability summaries and quarantine records live in a separate sidecar
+database (`flaky.sqlite3`) inside the locked data directory. Stored runs and
+their evidence are never modified, and `runs.sqlite3` keeps schema version 2.
+All quarantine changes are written to an append-only audit log.
+
+- `POST /api/flaky/rerun` (`202`): body `{ "run_id": "...", "times": 5, "case_ids": [...] }`.
+  `times` must be 2–20 (default 5). Each repetition is an independent run queued
+  through the normal run queue for the same fixture, or for the exact pinned
+  project revision recorded in the source run. Returns a `batch_id`; poll
+  `GET /api/flaky/batches/{batch_id}` until `status` is `completed` (`stopped`
+  means interrupted, for example by a service restart).
+- Batch `summary.cases` counts case-level `PASS` and `FAIL` verdicts only.
+  `BLOCKED` and `UNVERIFIED` runs or cases are counted in `blocked_unverified`
+  and never count as flips. A case is `suspected_flaky` when it has both PASS
+  and FAIL in at least two valid runs. Automatic retries never force a pass.
+- `GET /api/flaky/quarantines?scope=...` lists active quarantines for a scope
+  (`good`, `faulty`, or `project:<32 hex>`). `GET /api/flaky/quarantine-events`
+  returns the audit log.
+- `POST /api/flaky/quarantines` (`201`): body `{ "run_id", "case_id", "reason",
+  "sample_run_ids"? }`. Quarantine is manual; the API only flags candidates.
+  `sample_run_ids` (1–20) must be finished runs of the same fixture or project.
+  Returns `409` if already quarantined.
+- `POST /api/flaky/quarantines/release`: body `{ "scope", "case_id", "reason"? }`.
+  Returns `404` if the case is not currently quarantined.
+
+In `GET /api/runs/{current_id}/compare` and `compare.md`, an actively quarantined
+case is reported with category `QUARANTINED` and `reason_code` `CASE_QUARANTINED`.
+It is excluded from `REGRESSION`/`FIXED` counts and listed as
+"已隔离 N 条（不参与通过/回归判定）". The original five categories and their
+meanings are unchanged; when no case is quarantined, the comparison output is
+identical to previous versions.
+
 ## Local HTML projects and snapshots
 
 This version can import a **single UTF-8 HTML file you own** and a
